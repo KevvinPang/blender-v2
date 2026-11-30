@@ -291,6 +291,53 @@ def amount(item, frame, start, end, rate, adjacent_next=False):
     return item.intensity * t * t * (3 - 2 * t)
 
 
+def sync_brow_override(mesh, action, slot, ranges):
+    """Keep the suppression envelope in the same action as the manual face."""
+    keys = mesh.data.shape_keys
+    ad = keys.animation_data
+    prop = 'mocap_v2_manual_brows'
+    path = f'["{prop}"]'
+    drivers = [] if not ad else [c.driver for c in ad.drivers if c.data_path in {
+        f'key_blocks["V2 brow_{side}_{part}"].value'
+        for side in ('L','R') for part in ('inner','outer')}]
+    if not drivers:
+        return
+    if prop not in keys:
+        keys[prop] = 0.
+    for driver in drivers:
+        variable = driver.variables.get('manual')
+        if variable is None:
+            variable = driver.variables.new()
+            variable.name = 'manual'
+        target = variable.targets[0]
+        target.id_type = 'KEY'
+        target.id = keys
+        target.data_path = path
+        driver.expression = 'motion * gain * (1 - manual)'
+    if not action:
+        return
+    curve = action.fcurve_ensure_for_datablock(keys, path)
+    active = [(a,b,item) for a,b,item in ranges if item.intensity > 0]
+    samples = {}
+    for i,(a,b,item) in enumerate(active):
+        prev = i > 0 and active[i-1][1] >= a-1
+        following = i+1 < len(active) and active[i+1][0] <= b+1
+        fade = min(item.fade_frames, (b-a)//2) if item.transition == 'SMOOTH' else 0
+        if not prev:
+            samples[a-1] = 0.
+        for f in range(a,b+1):
+            t = min(1., 1. if prev or not fade else (f-a)/fade,
+                    1. if following or not fade else (b-f)/fade)
+            samples[f] = t*t*(3.-2.*t)
+        if not following:
+            samples[b+1] = 0.
+    curve.keyframe_points.clear()
+    for f, value in sorted((samples or {1:0.}).items()):
+        point = curve.keyframe_points.insert(f, value, options={'FAST'})
+        point.interpolation = 'LINEAR'
+    curve.update()
+
+
 def smooth_speech(values, rate, speed):
     """Symmetric filtering reduces rapid changes without moving the timeline.
 
@@ -761,6 +808,7 @@ def rebuild(scene):
                 point.interpolation = 'LINEAR'
             curve.update()
         apply_blinks(scene, keys, action, ad.action_slot, values)
+        sync_brow_override(face_object(scene), action, ad.action_slot, ranges)
         action['ellen_timed_expressions'] = True
         action['ellen_applied_speech_gain'] = settings.global_speech_gain
         action['ellen_applied_speech_speed'] = settings.speech_speed

@@ -17,7 +17,9 @@ options = vision.FaceLandmarkerOptions(
     base_options=python.BaseOptions(model_asset_buffer=model.read_bytes()),
     running_mode=vision.RunningMode.VIDEO, num_faces=1,
     output_face_blendshapes=True, output_facial_transformation_matrixes=True)
-cap = cv2.VideoCapture(str(next(job.glob('*30fps.mp4'))))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from runtime import working_video
+cap = cv2.VideoCapture(str(working_video(job)))
 landmarks = np.full((count, 478, 3), np.nan)
 matrices = np.full((count, 4, 4), np.nan)
 valid = np.zeros(count, bool)

@@ -12,7 +12,9 @@ parser.add_argument('job');parser.add_argument('output',nargs='?')
 parser.add_argument('--mode',choices=['image','video'],default='image')
 parser.add_argument('--single-pass',action='store_true',help='Diagnostic: disable crop/mirror consensus')
 args=parser.parse_args()
-job=Path(args.job);video=next(job.glob('*30fps.mp4'))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from runtime import working_video
+job=Path(args.job);video=working_video(job)
 model=extensions/'user_default/media_to_pose/assets/models/hand_landmarker.task'
 options=vision.HandLandmarkerOptions(base_options=python.BaseOptions(model_asset_buffer=model.read_bytes()),
     # VIDEO mode can retain an incorrect finger configuration during fast

@@ -204,7 +204,70 @@ def smooth_hand_track(track,uvtrack,valid,max_gap=10):
             valid[t]=True
     return observed
 
-def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts=None):
+def hand_track_anchors(landmarks):
+    """Return wrist and palm-center image positions for temporal association."""
+    points = landmarks[:, :2]
+    palm_center = np.median(landmarks[[0, 5, 9, 13, 17], :2], axis=0)
+    return np.stack((points[0], palm_center))
+
+
+def single_hand_duplicates(landmarks, scores, labels, hand_valid):
+    """Resolve overlapping fits only when a one-hand track corroborates them."""
+    duplicates = {}
+    if hand_valid is None:
+        return duplicates
+    for t in np.flatnonzero((scores >= .55).all(axis=1)):
+        window = slice(max(0, t-5), min(len(scores), t+6))
+        sides = np.flatnonzero(hand_valid[t])
+        if len(sides) != 1:
+            continue
+        side = int(sides[0])
+        if hand_valid[window, 1-side].any() or hand_valid[window, side].mean() < .8:
+            continue
+        points = np.clip(landmarks[t, :, :, :2], 0, 1)
+        if not np.isfinite(points).all():
+            continue
+        lo, hi = points.min(axis=1), points.max(axis=1)
+        area = np.prod(hi-lo, axis=1)
+        intersection = np.prod(np.maximum(0, hi.min(axis=0)-lo.max(axis=0)))
+        if area.min() <= 0 or intersection < .80 * area.min():
+            continue
+        # Require a nearby single-hand observation of the same side and location.
+        # Two real hands can overlap and the independent detector can miss one.
+        label = ('Left','Right')[side]
+        center = (lo + hi).mean(axis=0) / 2
+        supported = False
+        references = []
+        for k in range(max(0,t-12),min(len(scores),t+13)):
+            slots = np.flatnonzero(scores[k] >= .55)
+            if len(slots) != 1 or labels[k, slots[0]] != label or not hand_valid[k,side] or hand_valid[k,1-side]:
+                continue
+            palm = np.median(landmarks[k,slots[0],[0,5,9,13,17],:2],axis=0)
+            if np.linalg.norm(palm-center) < .6*np.linalg.norm(hi.max(axis=0)-lo.min(axis=0)):
+                supported = True
+                if abs(k-t) <= 5:
+                    references.append((k, int(slots[0])))
+        if supported:
+            candidates = np.flatnonzero(scores[t] >= .55)
+            selected = max(candidates,
+                           key=lambda slot:(labels[t,slot] == label, scores[t,slot]))
+            if references:
+                nearest_distance = min(abs(k-t) for k, _ in references)
+                nearest = [(k, slot) for k, slot in references
+                           if abs(k-t) == nearest_distance]
+                reference = np.mean(
+                    [hand_track_anchors(landmarks[k,slot]) for k,slot in nearest], axis=0)
+                ranked = sorted(
+                    (float(np.linalg.norm(hand_track_anchors(landmarks[t,slot])-reference,
+                                          axis=1).mean()), int(slot))
+                    for slot in candidates)
+                if (ranked[0][0] < .25 and
+                        ranked[1][0] - ranked[0][0] >= .12):
+                    selected = ranked[0][1]
+            duplicates[t] = (side, int(selected))
+    return duplicates
+
+def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts=None,hand_valid=None,working_video=None,fps=30.):
     """Use visible hand geometry; keep FlowHMR as the missing-hand fallback.
 
     Handedness scores are association scores, not landmark confidence. The
@@ -213,6 +276,7 @@ def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts
     if path is None:return {},{},{},{},{}
     data=np.load(path);targets={};stats={};blends={};wrist_goals={};tracks={}
     assigned={'L':[None]*T,'R':[None]*T}
+    duplicates=single_hand_duplicates(data['normalized_landmarks'],data['scores'],data['labels'],hand_valid)
     singleton=[]
     for t in range(T):
         candidates=[]
@@ -221,6 +285,15 @@ def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts
             if data['scores'][t,h]<.55 or not np.isfinite(pts).all():continue
             if np.ptp(uv,axis=0).max()<.08 or np.linalg.norm(np.cross(pts[5]-pts[0],pts[17]-pts[0]))<1e-5:continue
             candidates.append(h)
+        if t in duplicates and candidates:
+            owner_index, preferred = duplicates[t]
+            owner=('L','R')[owner_index]
+            label='Left' if owner=='L' else 'Right'
+            h=preferred if preferred in candidates else max(
+                candidates,key=lambda slot:(data['labels'][t,slot]==label,data['scores'][t,slot]))
+            assigned[owner][t]=h
+            singleton.append(None)
+            continue
         singleton.append(candidates[0] if len(candidates)==1 else None)
         if len(candidates)==2 and body_uv is not None and np.isfinite(body_uv[t,[41,62]]).all():
             d=np.array([[np.linalg.norm(data['normalized_landmarks'][t,h,0,:2]*[width,height]-body_uv[t,w])
@@ -296,7 +369,7 @@ def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts
         propagated,relative_scale=resolve_perspective(track,uvtrack,valid,raw_uv,face,
             forward,backward,np.array([width,height]))
         from partial_digits import recover_digits
-        video=next(Path(path).parent.glob('*_30fps.mp4'),None)
+        video=Path(working_video) if working_video else next(Path(path).parent.glob('*fps.mp4'),None)
         digit_weights,partial_gap=recover_digits(video,track,uvtrack,valid,observed_valid & ~repaired,
                                      forward,backward,np.array([width,height]))
         partial=digit_weights.any(axis=1)
@@ -339,7 +412,7 @@ def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts
             elbow=body_uv[:,7 if side=='L' else 8]/[width,height]
             tracks[side]['elbow_visible']=np.all((elbow>=0)&(elbow<=1),axis=1)
         from hand_visibility import edge_transitions
-        edge_transitions(tracks[side],30.)
+        edge_transitions(tracks[side],fps)
         observed_valid[propagated | partial | partial_gap]=False
         stats[side]['partial_digit_frames']=int((partial & ~partial_gap).sum())
         stats[side]['flow_supported_frames']=int(propagated.sum())
@@ -398,6 +471,7 @@ def main():
     p.add_argument('--face-observations')
     p.add_argument('--hamer-fingers')
     p.add_argument('--hand-parts')
+    p.add_argument('--working-video')
     p.add_argument('--gaze-mode',choices=['video','legacy_camera'],default='video')
     p.add_argument('--gaze-reference-frame',type=int,help='User-labelled frame looking at the source lens')
     p.add_argument('--head-mode',choices=['body','face'],default='body')
@@ -518,7 +592,8 @@ def main():
     cam.rotation_mode='QUATERNION';cd.sensor_fit='HORIZONTAL';cd.sensor_width=36
     s.render.resolution_x=width;s.render.resolution_y=height;s.render.resolution_percentage=100
     s.render.pixel_aspect_x=1;s.render.pixel_aspect_y=float(K[0,0,0]/K[0,1,1])
-    s.render.fps=int(motion['mocap_framerate']);s.render.fps_base=1;s.frame_start=1;s.frame_end=T
+    fps=float(motion['mocap_framerate'])
+    s.render.fps=round(fps);s.render.fps_base=s.render.fps/fps;s.frame_start=1;s.frame_end=T
     source_rt=raw['RT_vggt'] if 'RT_vggt' in raw.files else raw['RT']
     c2w=np.linalg.inv(source_rt);relative=np.linalg.inv(c2w[0])[None]@c2w
     hand_R=np.array([cv_rotation.T@r[:3,:3] for r in relative])
@@ -527,8 +602,14 @@ def main():
     if args.hand_parts:
         with np.load(args.hand_parts) as archive:
             parts=dict(archive)
+    hand_valid=None
+    if args.hamer_fingers:
+        with np.load(args.hamer_fingers) as fingers:
+            hand_valid=fingers['valid']
+        if hand_valid.shape!=(T,2):
+            raise ValueError('HaMeR frame count does not match the animation')
     hand_data,hand_stats,hand_blends,wrist_goals,hand_tracks=hand_targets(
-        args.hands,rig,T,hand_rig_R,K,width,height,obs['keypoints_2d'],face,parts)
+        args.hands,rig,T,hand_rig_R,K,width,height,obs['keypoints_2d'],face,parts,hand_valid,args.working_video,fps)
     anchors=['eyeLf03Joint','eyeRt03Joint','faceMdNoseJoint','Arm_L','Arm_R']
     # This close crop has shoulders partly outside the frame. Their inferred
     # width must not outweigh visible face anchors and force an extreme zoom.
@@ -728,6 +809,8 @@ def main():
         s.camera=framing_camera
     print('V2_PROGRESS 头眼视线与连续性处理',flush=True)
     face_report=apply_face(s,rig,face,key_quat,K,(height,width),args.gaze_reference_frame,args.gaze_mode,args.head_mode,args.preserve_expressions)
+    from brow_motion import bake_brows
+    face_report['brows_driven'] = bake_brows(s,rig,face)
     shape_owners=[o.data.shape_keys for o in s.objects if o.type=='MESH' and o.data.shape_keys
                   and any(m.type=='ARMATURE' and m.object==rig for m in o.modifiers)]
     if args.preserve_expressions:shape_owners=[]
@@ -794,7 +877,10 @@ def main():
     from part_projection import align_parts
     align_parts(s,rig,hand_tracks)
     from temporal_denoise import stabilize_final_hands
-    stabilize_final_hands(s,rig,hand_tracks)
+    if args.hands:
+        from hand_motion_finish import add_image_context
+        add_image_context(hand_tracks,Path(args.hands).parent)
+    stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)
     from shoulder_frills import stabilize
     stabilize(rig)

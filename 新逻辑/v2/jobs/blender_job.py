@@ -3,6 +3,8 @@ import json, os, subprocess, sys, time, traceback
 from pathlib import Path
 
 V2=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(V2))
+from runtime import working_video
 
 
 def atomic(path,data):
@@ -71,21 +73,22 @@ def main(request_path):
         if request['camera_mode']=='DYNAMIC':
             processed=job/'camera_joint.npz'
             run('4/5 背景运动与人物定位协调',[request['python'],V2/'camera/prepare_joint_camera.py',
-                camera[0],job/(Path(request['video']).stem+'_30fps.mp4'),
+                camera[0],working_video(job),
                 job/'face_observations.npz',job/'sam_observations.npz',processed,job/'background_motion.npz'])
             camera=[processed]
         hand_python=Path(request.get('hamer_python', Path.home()/'Downloads/WiLoR-main/.venv/Scripts/python.exe'))
         fingers=root/'hamer_fingers.npz'
         run('4/5 HaMeR 完整指形',[hand_python,V2/'jobs/hamer_fingers.py',
-            job/(Path(request['video']).stem+'_30fps.mp4'),fingers])
+            working_video(job),fingers])
         parts=root/'hand_parts.npz'
         run('4/5 手部出入镜逐点追踪',[hand_python,V2/'jobs/hand_parts.py',
-            job/(Path(request['video']).stem+'_30fps.mp4'),job/'hand_observations.npz',parts])
+            working_video(job),job/'hand_observations.npz',parts])
         command=[request['blender'],'--background','--factory-startup',request['snapshot'],
             '--python-exit-code','1','--python',V2/'jobs/export_take.py','--',motion[0],root/'result.blend',
             '--camera-track',camera[0],'--observations',job/'sam_observations.npz',
             '--hands',job/'hand_observations.npz','--face-observations',job/'face_observations.npz','--hamer-fingers',fingers,
             '--hand-parts',parts,
+            '--working-video',working_video(job),
             '--head-mode','face','--gaze-mode','video','--gaze-reference-frame',str(request['gaze_reference']),
             '--rig-name',request['rig'],'--framing',request['framing'],'--preserve-expressions']
         run('5/5 艾莲重定向与连续性处理',command)

@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import configure_imports
+from runtime import configure_imports, working_video
 configure_imports()
 import argparse
 import numpy as np
@@ -19,7 +19,7 @@ def main():
         camera_path=next(job.glob('*vggt_camera.npz'))
     camera=np.load(camera_path)
     boxes=np.load(next(job.glob('*bbox.npz')))['bbox']
-    cap=cv2.VideoCapture(str(next(job.glob('*30fps.mp4'))))
+    cap=cv2.VideoCapture(str(working_video(job)))
     extractor=build_sam3d_extractor(torch.device('cuda'),frame_batch_size=1,
                                    use_gpu_preprocess=False,use_compile=False)
     if len(boxes)<2:raise ValueError('At least two video frames are required')

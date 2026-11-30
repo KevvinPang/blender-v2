@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -59,6 +60,7 @@ def main() -> int:
     (job / "request.json").write_text(json.dumps(vars(args), ensure_ascii=True, indent=2), encoding="utf-8")
 
     import torch
+    from flowhmr.utils.runtime_video_processing import VideoProcessor
     from flowhmr.pipeline.v2m_inference import V2MInferenceEngine
     from v2.camera.blender_export import export_blender_camera_npz
 
@@ -71,6 +73,20 @@ def main() -> int:
     if args.device.startswith("cuda:"):
         torch.cuda.set_device(args.device)
     os.chdir(REPO_ROOT)
+
+    source_fps = VideoProcessor.get_video_meta(str(video)).fps
+    if not 0 < source_fps:
+        raise ValueError(f"Cannot determine video frame rate: {video}")
+    working = job / ("source_frames" + video.suffix.lower())
+    if (job / f"{video.stem}_bbox.npz").exists():
+        if (not working.is_file() or working.stat().st_mtime_ns != video.stat().st_mtime_ns
+                or working.stat().st_size != video.stat().st_size):
+            raise ValueError("Cached observations belong to a different source. Select a fresh output directory.")
+    else:
+        temporary = working.with_suffix(".partial")
+        shutil.copy2(video, temporary)
+        os.replace(temporary, working)
+    print(f"[v2] processing original video frames at {source_fps:.6f} fps", flush=True)
 
     print(f"[v2] video={video}")
     print(f"[v2] output={job}")
@@ -90,6 +106,7 @@ def main() -> int:
         max_frames=args.max_frames if args.max_frames > 0 else None,
         vggt_frame_interval=max(1, args.vggt_interval), static_camera=args.static_camera,
         progress_callback=progress, sam_chunk_size=max(1, args.sam_chunk_size),
+        source_working_video=str(working),
     )
 
     raw_camera = job / f"{video.stem}_{'static' if args.static_camera else 'vggt'}_camera.npz"
@@ -101,6 +118,8 @@ def main() -> int:
     metadata = {
         "schema_version": "mocap-v2-dynamic-baseline-1",
         "video": str(video),
+        "working_video": working.name,
+        "fps": source_fps,
         "raw_camera": str(raw_camera),
         "blender_camera": str(blender_camera),
         "motion_npz": str(job / f"{video.stem}_seed{args.seed}_origin.npz"),

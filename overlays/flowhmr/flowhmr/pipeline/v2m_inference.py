@@ -245,7 +245,7 @@ def _rotate_smplh_params_y180(poses_aa: np.ndarray, trans: np.ndarray):
     return poses_aa, trans
 
 
-def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True):
+def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True, fps: float = 30):
     """Write the SMPL-H npz and, if the Autodesk FBX SDK is installed, the .fbx."""
     from flowhmr.core.math.geometry import (
         rot6d_to_rotation_matrix,
@@ -270,7 +270,7 @@ def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True,
         "betas": shapes.cpu().numpy(),
         "trans": trans_np,
         "Rh": poses_np[:, 0, :],
-        "mocap_framerate": 30,
+        "mocap_framerate": fps,
         "num_frames": length,
         "gender": "neutral",
     }
@@ -898,7 +898,7 @@ class V2MInferenceEngine:
                       person_selector: Callable = None,
                       progress_callback: Callable[[StageName, int, str], None] = None,
                       cancel_check: Callable[[], None] = None,
-                      sam_chunk_size: int = 16) -> str:
+                      sam_chunk_size: int = 16, source_working_video: str | None = None) -> str:
         """Video -> SMPL-H motion.
 
         static_camera: skip VGGT and use a fixed pose with default intrinsics.
@@ -934,12 +934,12 @@ class V2MInferenceEngine:
         print(f"\n  === Step 1: Bbox ===")
         _pcb(StageName.DETECTION, 0, "Starting bbox extraction")
 
+        working_video = source_working_video or self.proc.transcode(video_path, backup_dir=sub_dir, force_fps=30)
+        working_fps = self.proc.get_video_meta(working_video).fps
         if os.path.exists(bbox_npz_path):
             print(f"  [bbox] skip (exists): {bbox_npz_path}")
-            working_video = self.proc.transcode(video_path, backup_dir=sub_dir, force_fps=30)
             _pcb(StageName.DETECTION, 100, "Bbox cached")
         else:
-            working_video = self.proc.transcode(video_path, backup_dir=sub_dir, force_fps=30)
             _pcb(StageName.DETECTION, 20, "Transcoded, detecting")
 
             result = self.proc.detect_and_track(working_video)
@@ -975,6 +975,10 @@ class V2MInferenceEngine:
                       f"frame_range=[{int(track.frames.min())},{int(track.frames.max())}] "
                       f"/ total={result.total_frames}")
             bbox_np, start_end = VideoProcessor.track_bboxes(result, track_idx)
+            if source_working_video:
+                first, last = map(int, start_end)
+                bbox_np = np.pad(bbox_np, ((first, result.total_frames-1-last), (0,0)), mode="edge")
+                start_end = np.array([0, result.total_frames-1], dtype=np.int64)
 
             np.savez(bbox_npz_path, bbox=bbox_np, start_end=start_end)
             print(f"  [bbox] saved -> {bbox_npz_path}  (shape={bbox_np.shape})")
@@ -1179,13 +1183,13 @@ class V2MInferenceEngine:
             origin_output["trans"][:, :, 1] -= floor_y[:, None]
 
         save_fbx(origin_output, length=T, output_path=origin_fbx_path,
-                 save_npz=True, export_mesh=True)
+                 save_npz=True, export_mesh=True, fps=working_fps)
         _pcb(StageName.GENERATION, 70, "Origin FBX saved")
 
         if self.postprocess is not None:
             output = self.postprocess.run(output)
             save_fbx(output, length=T, output_path=final_fbx_path,
-                     save_npz=True, export_mesh=True)
+                     save_npz=True, export_mesh=True, fps=working_fps)
         _pcb(StageName.GENERATION, 100, "Generation complete")
 
 

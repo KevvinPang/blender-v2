@@ -50,14 +50,66 @@ def assist(scene,rig):
     if path.is_file():
         with np.load(path) as data:
             if 'hand_visibility' in data:visibility=data['hand_visibility'].copy()
-    return apply(scene,rig,scene.mocap_v2,visibility)
+    action=apply(scene,rig,scene.mocap_v2,visibility)
+    from arm_clearance import enforce
+    from hand_refinement import load_tracks
+    track_path=Path(rig.get('mocap_v2_hand_tracks',''))
+    tracks=load_tracks(track_path) if track_path.is_file() else {}
+    repairs=enforce(scene,rig,tracks)
+    action['mocap_v2_arm_clearance_repairs']=json.dumps(repairs)
+    return action
+
+
+def blink_video(rig):
+    if rig.get('mocap_v2_blink_video'):
+        return rig['mocap_v2_blink_video']
+    diagnostics=rig.get('mocap_v2_diagnostics')
+    if diagnostics:
+        request=Path(diagnostics).parent/'request.json'
+        if request.is_file():
+            try:
+                return json.loads(request.read_text(encoding='utf8')).get('video')
+            except (OSError,ValueError):
+                pass
+
+
+def switch_blink_video(scene,rig,previous,video):
+    import ellen_expression_timeline as expr
+    current=Path(bpy.path.abspath(str(video))).resolve()
+    if previous and Path(bpy.path.abspath(str(previous))).resolve()!=current:
+        selected=scene.ellen_expression_object
+        try:
+            for mesh in scene.objects:
+                if mesh.type!='MESH' or mesh.find_armature()!=rig or not mesh.data.shape_keys:
+                    continue
+                settings=mesh.ellen_expression_track
+                if not settings.blinks:
+                    continue
+                scene.ellen_expression_object=mesh
+                saved=[{k:getattr(item,k) for k in expr.ExpressionBlink.__annotations__}
+                       for item in settings.blinks]
+                settings.blinks.clear()
+                try:
+                    ad=mesh.data.shape_keys.animation_data
+                    if ad and ad.action and ad.action==settings.generated_action:
+                        expr.rebuild(scene)
+                except Exception:
+                    for values in saved:
+                        item=settings.blinks.add()
+                        for k,v in values.items():setattr(item,k,v)
+                    raise
+        finally:
+            scene.ellen_expression_object=selected
+    rig['mocap_v2_blink_video']=str(current)
 
 
 def import_result(scene,rig,manifest_path,video,options=None):
     """Commit only target bone curves and cameras; facial datablocks stay in place."""
     from natural_motion import curve_map
     from presentation_camera import ensure_presentation_camera
+    from brow_motion import PATHS as brow_paths, bind_brows
     validate(scene,rig)
+    previous_video=blink_video(rig)
     manifest=json.loads(Path(manifest_path).read_text(encoding='utf8'))
     with bpy.data.libraries.load(manifest['blend'],link=False) as (src,dst):
         if manifest['action'] not in src.actions:raise ValueError('动作包缺少骨架动作')
@@ -78,8 +130,20 @@ def import_result(scene,rig,manifest_path,video,options=None):
         rig.animation_data_create().action=action
         if slot:
             rig.animation_data.action_slot=next(s for s in action.slots if s.identifier==slot.identifier)
-        for (path,index),source in curve_map(incoming,None).items():
-            if not (path.startswith('pose.bones[') or path=='location'):continue
+        sources=curve_map(incoming,None)
+        brows=any((p,0) in sources for p in brow_paths) and bind_brows(scene,rig)
+        for layer in action.layers:
+            for strip in layer.strips:
+                bag=strip.channelbag(rig.animation_data.action_slot) if rig.animation_data.action_slot else None
+                if bag:
+                    for curve in list(bag.fcurves):
+                        if curve.data_path in brow_paths:
+                            bag.fcurves.remove(curve)
+        for path in brow_paths:
+            prop=path[2:-2]
+            if prop in rig:rig[prop]=0.
+        for (path,index),source in sources.items():
+            if not (path.startswith('pose.bones[') or path=='location' or (brows and path in brow_paths)):continue
             target=action.fcurve_ensure_for_datablock(rig,path,index=index)
             for modifier in list(target.modifiers):target.modifiers.remove(modifier)
             target.keyframe_points.clear();target.keyframe_points.add(len(source.keyframe_points))
@@ -135,6 +199,9 @@ def import_result(scene,rig,manifest_path,video,options=None):
         if incoming.users==0:bpy.data.actions.remove(incoming)
     # Auxiliary failures are visible, and never discard a successful body take.
     notices=[];scene.sam_ellen.rig=rig
+    try:
+        switch_blink_video(scene,rig,previous_video,video)
+    except Exception as exc:notices.append('眨眼：'+str(exc))
     if options:
         for key,value in options.items():setattr(scene.sam_ellen_editing,key,value)
     try:
@@ -153,6 +220,9 @@ def import_result(scene,rig,manifest_path,video,options=None):
     # Retain sound ownership when reapplying assistance later.
     base=rig.get('mocap_v2_base_action')
     if base:base['sam_audio_tracks']=rig.animation_data.action.get('sam_audio_tracks','[]')
+    # Audio and expression helpers may expand the range to legacy scene strips.
+    scene.frame_start=1
+    scene.frame_end=manifest['frames']
     scene.mocap_v2.status='完成：'+str(manifest['frames'])+' 帧。'+'；'.join(notices)
     scene.mocap_v2.result_path=str(manifest_path)
     return rig.animation_data.action
@@ -408,6 +478,8 @@ class V2Panel(bpy.types.Panel):
         if s.job_path:layout.operator('mocap_v2.log',icon='TEXT')
         col=layout.column();col.enabled=not bool(_job)
         if s.result_path:col.operator('mocap_v2.import_result',icon='IMPORT')
+        if s.rig and 'mocap_v2_brow_strength' in s.rig:
+            col.prop(s.rig,'["mocap_v2_brow_strength"]',text='眉毛动捕强度',slider=True)
         if s.rig and s.rig.get('mocap_v2_hand_tracks'):
             col.operator('mocap_v2.refit_hands',icon='CAMERA_DATA')
         box=col.box();box.label(text='自然辅助 · 保留有效捕获动作')

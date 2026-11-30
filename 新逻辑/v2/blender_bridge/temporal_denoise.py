@@ -108,7 +108,12 @@ def stabilize_final_hands(scene,rig,tracks):
                 maintain=.68*movement[t]**2/(movement[t]**2+.045**2)
                 local=Quaternion(filtered[t]).slerp(Quaternion(q[t]),maintain)
                 key_quat(bone,local,t+1,previous)
+    from hand_motion_finish import finish_hand_motion
+    finish_hand_motion(scene, rig, tracks)
+    from arm_clearance import enforce
+    checked = enforce(scene, rig, tracks)
     scene.frame_set(frame)
+    return checked
 
 
 def apply_to_scene(scene,rig,count):

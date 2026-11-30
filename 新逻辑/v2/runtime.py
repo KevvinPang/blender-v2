@@ -16,6 +16,17 @@ ASCII_MODEL_ROOT = Path(r"C:\mocap_v2_models")
 ASCII_OUTPUT_ROOT = Path(r"C:\mocap_v2_outputs")
 
 
+def working_video(job: Path) -> Path:
+    manifest = job / "motion_take.json"
+    name = json.loads(manifest.read_text(encoding="utf-8")).get("working_video") if manifest.is_file() else None
+    if name:
+        return job / name
+    legacy = list(job.glob("*_30fps.mp4"))
+    if len(legacy) != 1:
+        raise ValueError(f"Cannot identify the working video in {job}")
+    return legacy[0]
+
+
 def configure_imports() -> None:
     paths = [
         PROJECT_ROOT,

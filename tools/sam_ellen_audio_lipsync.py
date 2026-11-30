@@ -128,7 +128,7 @@ def bake(scene, filepath, start, gain=1, lead_ms=30, attach_audio=True,
                 sound.frame_final_end=min(sound.frame_final_end,replace_end+1)
         if not _capture and replace_end is None:
             scene.frame_end = max(scene.frame_end, int(frames[-1]))
-        if (any(i.enabled for i in settings.items) or settings.global_speech_gain != 1
+        if (settings.blinks or any(i.enabled for i in settings.items) or settings.global_speech_gain != 1
                 or settings.speech_speed != 1):
             settings.generated_action = None
             expr.rebuild(scene)
