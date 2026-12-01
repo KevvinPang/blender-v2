@@ -472,7 +472,7 @@ def main():
     p.add_argument('--hamer-fingers')
     p.add_argument('--hand-parts')
     p.add_argument('--working-video')
-    p.add_argument('--hand-fit-python', help='Capture Python with SciPy for face-relative hand placement')
+    p.add_argument('--hand-fit-python', help='Capture Python with SciPy for body-relative hand placement')
     p.add_argument('--gaze-mode',choices=['video','legacy_camera'],default='video')
     p.add_argument('--gaze-reference-frame',type=int,help='User-labelled frame looking at the source lens')
     p.add_argument('--head-mode',choices=['body','face'],default='body')
@@ -876,15 +876,16 @@ def main():
             hand_fit['hamer_frames']=apply_hamer_pose(s,rig,fingers['points'],fingers['valid'],hand_tracks)
     from part_projection import align_parts
     align_parts(s,rig,hand_tracks)
-    from temporal_denoise import stabilize_final_hands
     if args.hands:
         from hand_motion_finish import add_image_context
         add_image_context(hand_tracks,Path(args.hands).parent)
-    stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
     if args.hand_fit_python and not reuse_hands:
         from relative_hand import apply as fit_relative_hand
-        hand_fit['face_relative_left_frames'] = fit_relative_hand(
-            s,rig,hand_tracks,face,args.hands,args.hand_fit_python)
+        hand_fit['body_relative_frames'] = fit_relative_hand(
+            s,rig,hand_tracks,face,args.hands,args.hand_fit_python,obs['keypoints_2d'])
+    # Smooth and clear the final combined body-relative and image-relative fit.
+    from temporal_denoise import stabilize_final_hands
+    stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)
     from shoulder_frills import stabilize
     stabilize(rig)

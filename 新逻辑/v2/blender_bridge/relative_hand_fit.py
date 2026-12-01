@@ -1,13 +1,29 @@
-"""Fit Ellen's raised hand in face-relative coordinates in the capture Python."""
+"""Fit body-relative hand targets while preserving the captured arm pose."""
 
 import sys
+
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, median_filter
+from body_hand_targets import map_hand
+from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 
-def solve(p, K, face_points, landmarks, raw, face_valid, size, fps):
+def expanded_segments(qualified, padding, minimum_length):
+    """Add smooth entry/exit spans and bridge only nearby supported spans."""
+    qualified = np.asarray(qualified, dtype=bool)
+    supported = np.flatnonzero(np.diff(np.r_[False, qualified, False])).reshape(-1, 2)
+    expanded = np.zeros(len(qualified), dtype=bool)
+    for start, end in supported:
+        if end - start < minimum_length:
+            continue
+        expanded[max(0, start - padding) : min(len(qualified), end + padding)] = True
+    return np.flatnonzero(np.diff(np.r_[False, expanded, False])).reshape(-1, 2)
+
+
+def solve(
+    p, K, face_points, landmarks, raw, face_valid, size, fps, body_uv, body_points
+):
     factor = 1280.0 / size[1]
     size = size * factor
     K = K.copy()
@@ -47,44 +63,27 @@ def solve(p, K, face_points, landmarks, raw, face_valid, size, fps):
             goal,
         )
 
-    face_px = project(face_points)
-    src_eye = landmarks[:, [468, 473]].mean(1)
-    dst_eye = face_px[:, :2].mean(1)
-    src_mouth = landmarks[:, [13, 14]].mean(1)
-    scale_x = np.linalg.norm(face_px[:, 0] - face_px[:, 1], axis=1) / np.linalg.norm(
-        landmarks[:, 468] - landmarks[:, 473], axis=1
+    target, valid = map_hand(
+        raw,
+        landmarks,
+        project(face_points),
+        face_valid,
+        body_uv * factor,
+        project(body_points),
+        size,
+        rate,
     )
-    scale_y = (face_px[:, 3, 1] - dst_eye[:, 1]) / (src_mouth[:, 1] - src_eye[:, 1])
-    scale = median_filter(
-        np.column_stack((scale_x, scale_y)), size=(2 * round(3 * rate) + 1, 1)
-    )
-    target = dst_eye[:, None] + (raw - src_eye[:, None]) * scale[:, None]
-    valid = face_valid & np.isfinite(target).all((1, 2)) & (scale > 0).all(1)
-    # Correct only sustained pointing and open-palm gestures. Leave head contact and other gestures on their original take.
-    straight = np.linalg.norm(raw[:, 8] - raw[:, 5], axis=1) / np.maximum(
-        1, np.linalg.norm(np.diff(raw[:, 5:9], axis=1), axis=2).sum(1)
-    )
-    extended = (raw[:, 0, 1] - raw[:, 8, 1]) > 160
-    upraised = (raw[:, 8, 1] + 85 < raw[:, 12, 1]) | (
-        (raw[:, 0, 1, None] - raw[:, [8, 12, 16, 20], 1] > 120).all(1)
-    )
-    qual = valid & (straight > 0.88) & extended & upraised
+    qual = valid & ((raw >= 0) & (raw <= size)).all(2).any(1)
     turn = np.tile(np.eye(3), (len(p), 4, 1, 1))
     active = np.zeros(len(p), bool)
-    segments = np.flatnonzero(np.diff(np.r_[False, qual, False])).reshape(-1, 2)
-    expanded = np.zeros(len(p), bool)
-    for start, end in segments:
-        if end - start >= max(2, round(8 * rate)):
-            expanded[
-                max(0, start - round(9 * rate)) : min(len(p), end + round(9 * rate))
-            ] = True
-    segments = np.flatnonzero(np.diff(np.r_[False, expanded, False])).reshape(-1, 2)
+    fade = max(1, round(8 * rate))
+    segments = expanded_segments(qual, fade, max(2, round(4 * rate)))
     for start, end in segments:
         print("segment", start + 1, end, flush=True)
         params = []
         prior = np.zeros(9)
         for t in range(start, end):
-            if not valid[t]:
+            if not qual[t]:
                 params.append(np.full(9, np.nan))
                 continue
             c, a, e, w = p[t, :4]
@@ -94,16 +93,18 @@ def solve(p, K, face_points, landmarks, raw, face_valid, size, fps):
             weight[[0, 5, 8, 9, 17]] = [1.8, 1.6, 3.3, 1.3, 1.3]
             weight *= np.where(((raw[t] >= 0) & (raw[t] <= size)).all(1), 1, 0.25)
 
-            def residual(x):
-                hp, _, _ = pose(x, p[t])
+            def residual(x, frame=t, point_weight=weight, previous=prior):
+                hp, _, _ = pose(x, p[frame])
                 pix = (
-                    hp[:, :2] / np.maximum(0.045, hp[:, 2:]) * K[t, [0, 1], [0, 1]]
-                    + K[t, :2, 2]
+                    hp[:, :2]
+                    / np.maximum(0.045, hp[:, 2:])
+                    * K[frame, [0, 1], [0, 1]]
+                    + K[frame, :2, 2]
                 )
                 return np.r_[
-                    ((pix - target[t]) * weight[:, None]).ravel(),
+                    ((pix - target[frame]) * point_weight[:, None]).ravel(),
                     x * np.array([44, 44, 12, 12, 12, 42, 24, 24, 24]),
-                    (x - prior) * 60,
+                    (x - previous) * 60,
                 ]
 
             lo = np.array(
@@ -130,12 +131,18 @@ def solve(p, K, face_points, landmarks, raw, face_valid, size, fps):
             prior = result.x
             params.append(prior)
         params = np.array(params)
-        good = np.flatnonzero(np.isfinite(params[:, 0]))
-        for j in range(9):
-            params[:, j] = np.interp(np.arange(end - start), good, params[good, j])
+        supported = np.flatnonzero(np.isfinite(params[:, 0]))
+        for j in range(params.shape[1]):
+            params[:, j] = np.interp(
+                np.arange(len(params)), supported, params[supported, j]
+            )
         params = gaussian_filter1d(params, 1.5 * rate, axis=0, mode="nearest")
         for t, x in zip(range(start, end), params):
-            f = np.clip(min(t - start, end - 1 - t) / (11 * rate), 0, 1)
+            # Ease corrections outside supported spans. Keep the full fit while
+            # the hand is visible, including its final observed frames.
+            lead = t - start if start else fade
+            tail = end - 1 - t if end < len(p) else fade
+            f = np.clip(min(lead, tail) / fade, 0, 1)
             x = x * f * f * (3 - 2 * f)
             if not f:
                 continue
