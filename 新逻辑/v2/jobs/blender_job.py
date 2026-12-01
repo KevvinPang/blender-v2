@@ -87,7 +87,7 @@ def main(request_path):
             '--python-exit-code','1','--python',V2/'jobs/export_take.py','--',motion[0],root/'result.blend',
             '--camera-track',camera[0],'--observations',job/'sam_observations.npz',
             '--hands',job/'hand_observations.npz','--face-observations',job/'face_observations.npz','--hamer-fingers',fingers,
-            '--hand-parts',parts,
+            '--hand-parts',parts,'--hand-fit-python',request['python'],
             '--working-video',working_video(job),
             '--head-mode','face','--gaze-mode','video','--gaze-reference-frame',str(request['gaze_reference']),
             '--rig-name',request['rig'],'--framing',request['framing'],'--preserve-expressions']

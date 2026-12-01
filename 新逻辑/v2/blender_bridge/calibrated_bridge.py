@@ -6,7 +6,7 @@ import bpy
 from mathutils import Matrix,Vector,Quaternion
 from face_controls import load_face, head_target, apply_face, correct_head_roll
 from temporal_denoise import apply_to_scene as denoise_final_motion
-from presentation_camera import ensure_presentation_camera
+from presentation_camera import activate_take_camera, ensure_presentation_camera
 
 C=np.array([[1.,0.,0.],[0.,0.,-1.],[0.,1.,0.]])
 F=np.diag([1.,-1.,-1.])
@@ -472,6 +472,7 @@ def main():
     p.add_argument('--hamer-fingers')
     p.add_argument('--hand-parts')
     p.add_argument('--working-video')
+    p.add_argument('--hand-fit-python', help='Capture Python with SciPy for face-relative hand placement')
     p.add_argument('--gaze-mode',choices=['video','legacy_camera'],default='video')
     p.add_argument('--gaze-reference-frame',type=int,help='User-labelled frame looking at the source lens')
     p.add_argument('--head-mode',choices=['body','face'],default='body')
@@ -529,7 +530,6 @@ def main():
     # A snapshot may contain an older take of a different duration. All later
     # hand/assistance passes must use this take, including its final frames.
     rig['mocap_v2_frame_count']=T
-    navigation_offset=s.camera.matrix_basis.copy() if s.camera and s.camera.get('mocap_v2_navigation_view') else Matrix.Identity(4)
     base_world=rig.matrix_world.copy();base_location=rig.location.copy()
     rig.animation_data_clear();rig.animation_data_create().action=bpy.data.actions.new('V2 Calibrated Absolute FK')
     active=set(MAP.values())
@@ -562,7 +562,8 @@ def main():
     Rsc=rigid_rotation(J[0,si],obs['keypoints_3d'][0,oi])
     cv_rotation=Rsc@C.T@np.asarray(base_world.to_3x3()).T
     cd=bpy.data.cameras.new('V2 Video Intrinsics');cam=bpy.data.objects.new('V2 Video Camera',cd)
-    s.collection.objects.link(cam);s.camera=cam
+    s.collection.objects.link(cam)
+    activate_take_camera(s, cam)
     framing_calibration=None
     framing_camera=None
     if args.framing_calibration:
@@ -584,7 +585,7 @@ def main():
         child.data.shift_y=float(framing_calibration.get('shift_y',0.))
         child.name='相机V2 · 活动画面（近景）'
         framing_camera=child
-        s.camera=child
+        activate_take_camera(s, child)
         for screen in bpy.data.screens:
             for area in screen.areas:
                 if area.type=='VIEW_3D':
@@ -845,10 +846,8 @@ def main():
         s.camera=framing_camera
     stationary_denoising,world_shifts=denoise_final_motion(s,rig,T)
     locations+=world_shifts
-    # Apply the saved framing offset before fitting hands, so fitting and
-    # rendering use exactly the same editable presentation camera.
+    # Fit the new take through its own shot, before any manual framing edits.
     view=ensure_presentation_camera(s)
-    view.matrix_basis=navigation_offset
     stationary_denoising['final_root_fit']=refit_final_actor(s,rig,composition_uv,view.parent)
     stationary_denoising['placement_observations']=placement_report
     from actor_stability import stabilize_actor_projection
@@ -861,7 +860,8 @@ def main():
     if background_path:s['mocap_v2_background_motion']=background_path
     from hand_refinement import apply as refine_hands, evaluate as evaluate_hands, save_tracks
     from hand_preservation import observations_match,restore
-    if accepted_hands is not None and observations_match(accepted_tracks,hand_tracks):
+    reuse_hands = accepted_hands is not None and observations_match(accepted_tracks,hand_tracks)
+    if reuse_hands:
         # Same observed take: retain accepted hand articulation/size during a
         # camera/body update. Different video or changed detections refit fresh.
         for side,track in hand_tracks.items():
@@ -881,6 +881,10 @@ def main():
         from hand_motion_finish import add_image_context
         add_image_context(hand_tracks,Path(args.hands).parent)
     stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
+    if args.hand_fit_python and not reuse_hands:
+        from relative_hand import apply as fit_relative_hand
+        hand_fit['face_relative_left_frames'] = fit_relative_hand(
+            s,rig,hand_tracks,face,args.hands,args.hand_fit_python)
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)
     from shoulder_frills import stabilize
     stabilize(rig)

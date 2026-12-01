@@ -106,7 +106,7 @@ def switch_blink_video(scene,rig,previous,video):
 def import_result(scene,rig,manifest_path,video,options=None):
     """Commit only target bone curves and cameras; facial datablocks stay in place."""
     from natural_motion import curve_map
-    from presentation_camera import ensure_presentation_camera
+    from presentation_camera import activate_take_camera, ensure_presentation_camera, reset_imported_navigation
     from brow_motion import PATHS as brow_paths, bind_brows
     validate(scene,rig)
     previous_video=blink_video(rig)
@@ -119,6 +119,7 @@ def import_result(scene,rig,manifest_path,video,options=None):
     original=rig.animation_data.action if rig.animation_data else None
     slot=rig.animation_data.action_slot if rig.animation_data else None
     original_camera=scene.camera;original_frame=scene.frame_current
+    original_markers=[(m,m.camera) for m in scene.timeline_markers if m.camera]
     timing=(scene.frame_start,scene.frame_end,scene.render.fps,scene.render.fps_base,
             scene.render.resolution_x,scene.render.resolution_y)
     constraints=[(c,c.mute) for b in rig.pose.bones for c in b.constraints]
@@ -158,7 +159,10 @@ def import_result(scene,rig,manifest_path,video,options=None):
                 if c.name in states:c.mute=states[c.name]
         for obj in objects:scene.collection.objects.link(obj)
         # Requested objects are returned in requested order, even on name collisions.
-        scene.camera=objects[manifest['cameras'].index(manifest['camera'])]
+        take_camera=objects[manifest['cameras'].index(manifest['camera'])]
+        reset_imported_navigation(take_camera)
+        activate_take_camera(scene,take_camera)
+        bpy.context.view_layer.update()
         scene.render.fps=manifest['fps'];scene.render.fps_base=manifest['fps_base']
         scene.render.resolution_x,scene.render.resolution_y=manifest['resolution']
         scene.frame_start=1;scene.frame_end=manifest['frames']
@@ -190,6 +194,7 @@ def import_result(scene,rig,manifest_path,video,options=None):
                 if k in rig:del rig[k]
             else:rig[k]=value
         scene.camera=original_camera
+        for marker,camera in original_markers:marker.camera=camera
         (scene.frame_start,scene.frame_end,scene.render.fps,scene.render.fps_base,
          scene.render.resolution_x,scene.render.resolution_y)=timing
         for obj in objects:bpy.data.objects.remove(obj,do_unlink=True)

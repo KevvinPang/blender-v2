@@ -3,6 +3,27 @@ import bpy
 from mathutils import Matrix
 
 
+def activate_take_camera(scene, camera):
+    scene.camera = camera
+    for marker in scene.timeline_markers:
+        if marker.camera:
+            marker.camera = camera
+
+
+def reset_imported_navigation(view):
+    """Older packages may contain a keyed or static manual framing offset."""
+    if not view.get('mocap_v2_navigation_view'):
+        return
+    view.animation_data_clear()
+    view.constraints.clear()
+    view.delta_location = (0., 0., 0.)
+    view.delta_rotation_euler = (0., 0., 0.)
+    view.delta_rotation_quaternion = (1., 0., 0., 0.)
+    view.delta_scale = (1., 1., 1.)
+    view.matrix_parent_inverse = Matrix.Identity(4)
+    view.matrix_basis = Matrix.Identity(4)
+
+
 def ensure_presentation_camera(scene):
     source=scene.camera
     if source.get('mocap_v2_navigation_view'):
@@ -26,9 +47,7 @@ def ensure_presentation_camera(scene):
     view.lock_rotation=(False,False,False)
     scene['MocapCameraDistanceEnabled']=True
     scene['MocapCameraDistanceView']=view
-    scene.camera=view
-    for marker in scene.timeline_markers:
-        if marker.camera:marker.camera=view
+    activate_take_camera(scene, view)
     for screen in bpy.data.screens:
         for area in screen.areas:
             for space in area.spaces:
