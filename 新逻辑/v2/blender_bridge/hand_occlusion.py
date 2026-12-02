@@ -1,6 +1,45 @@
 """Reconstruct short hand/face occlusions using two observed endpoints."""
 import numpy as np
-from hand_visibility import sample, inside, PALM
+from hand_visibility import PALM, inside, sample
+
+
+def ear_track_outliers(landmarks, scores, face, body_uv, image_size, hand_valid, fps):
+    """Identify compact hand fits locked to a temple while both wrists are distant."""
+    reject = np.zeros(scores.shape, bool)
+    if face is None or face.get('landmarks') is None or body_uv is None:
+        return reject
+    temples = face['landmarks'][:, [234, 454], :2] * image_size
+    across = temples[:, 1] - temples[:, 0]
+    width = np.linalg.norm(across, axis=1)
+    radius = max(2, round(.10 * fps))
+    # A hand independently observed around contact can disappear behind the head.
+    supported = hand_valid.any(axis=1) if hand_valid is not None else np.zeros(len(scores), bool)
+    offsets = np.full((*scores.shape, 2, 2), np.nan)
+    for t, slot in zip(*np.where(scores >= .55)):
+        if not face['valid'][t] or not np.isfinite(width[t]) or width[t] < 1:
+            continue
+        points = landmarks[t, slot, :, :2] * image_size
+        wrists = body_uv[t, [41, 62]]
+        if not np.isfinite(points).all() or not np.isfinite(wrists).all():
+            continue
+        if np.min(np.linalg.norm(wrists - points[0], axis=1)) <= width[t]:
+            continue
+        if supported[max(0,t-radius):t+radius+1].any():
+            continue
+        axis = across[t] / width[t]
+        basis = np.array([axis, [-axis[1], axis[0]]])
+        span = np.ptp(points @ basis.T, axis=0) / width[t]
+        if span[0] > .32 or span[1] > .55:
+            continue
+        relative = (np.median(points, axis=0) - temples[t]) @ basis.T / width[t]
+        ear = np.argmin(np.linalg.norm(relative, axis=1))
+        if abs(relative[ear, 0]) <= .30 and abs(relative[ear, 1]) <= .32:
+            offsets[t, slot, ear] = relative[ear]
+    for t, slot, ear in zip(*np.where(np.isfinite(offsets[..., 0]))):
+        nearby = offsets[max(0,t-radius):t+radius+1, :, ear]
+        close = np.linalg.norm(nearby - offsets[t, slot, ear], axis=-1) < .13
+        reject[t, slot] = close.any(axis=1).sum() >= 3
+    return reject
 
 
 def unsupported_face_track(uv, face, body_uv, image_size):

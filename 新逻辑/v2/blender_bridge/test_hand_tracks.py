@@ -184,4 +184,23 @@ for frame,q in bones['Wrist_L'].keys.items():
 for frame,q in bones['Wrist_R'].keys.items():
     expected=Quaternion((0,0,1),(frame-1)*.3)
     assert abs(q.dot(expected))>.99999,(frame,q,expected)
+from part_projection import attach_boxes, box_targets
+
+# One visible hand grows across a bounded landmark dropout.
+observed = np.array([True, False, False, False, True])
+extent = np.array([.2, .3, .5, .3, .2])
+box = np.column_stack([.5-extent/2, .5-extent/2, .5+extent/2, .5+extent/2])
+hands = {'L': {'observed': observed, 'held': np.zeros(5,bool),
+               'valid': np.ones(5,bool), 'uv': np.full((5,21,2),.5)}}
+hands['L']['uv'][:,0] = .44
+hands['L']['uv'][:,9] = .56
+assert not box_targets(hands['L'],30)
+measurements = {'boxes_uv': np.stack((box,box),axis=1), 'valid': np.ones((5,2),bool)}
+attach_boxes(hands,measurements)
+targets = box_targets(hands['L'],30)
+assert set(targets)=={1,2,3}
+assert np.allclose(targets[2][1],.3)
+measurements['valid'][2,0]=False
+attach_boxes(hands,measurements)
+assert not box_targets(hands['L'],30)
 print('HAND_TRACK_TESTS_PASS')

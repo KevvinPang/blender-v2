@@ -276,13 +276,19 @@ def hand_targets(path,rig,T,camera_R,K,width,height,body_uv=None,face=None,parts
     if path is None:return {},{},{},{},{}
     data=np.load(path);targets={};stats={};blends={};wrist_goals={};tracks={}
     assigned={'L':[None]*T,'R':[None]*T}
-    duplicates=single_hand_duplicates(data['normalized_landmarks'],data['scores'],data['labels'],hand_valid)
+    from hand_occlusion import ear_track_outliers
+    landmarks = data['normalized_landmarks']
+    scores = data['scores'].copy()
+    rejected_ears = ear_track_outliers(landmarks, scores, face, body_uv, np.array([width,height]), hand_valid, fps)
+    scores[rejected_ears] = 0
+    duplicates=single_hand_duplicates(landmarks,scores,data['labels'],hand_valid)
     singleton=[]
     for t in range(T):
         candidates=[]
         for h in range(2):
-            uv=data['normalized_landmarks'][t,h,:,:2];pts=data['world_landmarks'][t,h]
-            if data['scores'][t,h]<.55 or not np.isfinite(pts).all():continue
+            if scores[t,h]<.55:continue
+            uv=landmarks[t,h,:,:2];pts=data['world_landmarks'][t,h]
+            if not np.isfinite(pts).all():continue
             if np.ptp(uv,axis=0).max()<.08 or np.linalg.norm(np.cross(pts[5]-pts[0],pts[17]-pts[0]))<1e-5:continue
             candidates.append(h)
         if t in duplicates and candidates:
@@ -874,16 +880,21 @@ def main():
         from hamer_pose import apply_hamer_pose
         with np.load(args.hamer_fingers) as fingers:
             hand_fit['hamer_frames']=apply_hamer_pose(s,rig,fingers['points'],fingers['valid'],hand_tracks)
+            if 'boxes_uv' in fingers:
+                from part_projection import attach_boxes
+                attach_boxes(hand_tracks, fingers, image_scale, image_offset / [width,height])
     from part_projection import align_parts
     align_parts(s,rig,hand_tracks)
     if args.hands:
         from hand_motion_finish import add_image_context
         add_image_context(hand_tracks,Path(args.hands).parent)
+    from part_projection import fit_box_depth
+    hand_fit['box_depth_frames'] = fit_box_depth(s,rig,hand_tracks)
     if args.hand_fit_python and not reuse_hands:
         from relative_hand import apply as fit_relative_hand
         hand_fit['body_relative_frames'] = fit_relative_hand(
             s,rig,hand_tracks,face,args.hands,args.hand_fit_python,obs['keypoints_2d'])
-    # Smooth and clear the final combined body-relative and image-relative fit.
+    # Smooth and clear the combined hand fit after all placement corrections.
     from temporal_denoise import stabilize_final_hands
     stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)
