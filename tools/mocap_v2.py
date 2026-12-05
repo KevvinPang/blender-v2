@@ -14,11 +14,17 @@ V2=ROOT/'新逻辑/v2'
 for path in (ROOT/'tools',V2/'blender_bridge'):
     if str(path) not in sys.path:sys.path.insert(0,str(path))
 _job=None
+from character_rig import BODY
 
 
 def rig_changed(settings,context):
     if settings.rig and hasattr(settings.id_data,'sam_ellen'):
         settings.id_data.sam_ellen.rig=settings.rig
+
+
+def character_target(scene,obj):
+    return (obj is not None and obj.type=='ARMATURE' and scene.objects.get(obj.name)==obj
+            and any(mesh.type=='MESH' and mesh.find_armature()==obj for mesh in scene.objects))
 
 
 def fingerprint(rig):
@@ -33,9 +39,9 @@ def fingerprint(rig):
 
 
 def validate(scene,rig):
-    if not rig or rig.type!='ARMATURE':raise ValueError('请选择艾莲骨架')
-    missing=[n for n in ('Head','Neck','Arm_L','Arm_R','Eye_L','Eye_R') if n not in rig.pose.bones]
-    if missing:raise ValueError('骨架缺少所需骨骼：'+', '.join(missing))
+    from character_rig import resolve
+    if not character_target(scene,rig):raise ValueError('请选择当前场景中驱动角色网格的骨架')
+    resolve(rig)
     if rig.animation_data and any(not t.mute for t in rig.animation_data.nla_tracks):
         raise ValueError('此骨架有启用的 NLA 轨道，请先停用叠加轨道后生成，避免动作重复叠加')
     if any(r.enabled and r.end_frame<r.start_frame for r in scene.mocap_v2.away_ranges):
@@ -45,6 +51,9 @@ def validate(scene,rig):
 
 
 def assist(scene,rig):
+    from character_rig import detailed,resolve
+    if not detailed(rig,resolve(rig)):
+        return rig.animation_data.action
     from natural_motion import apply
     visibility=None;path=Path(rig.get('mocap_v2_diagnostics',''))
     if path.is_file():
@@ -204,6 +213,8 @@ def import_result(scene,rig,manifest_path,video,options=None):
         if incoming.users==0:bpy.data.actions.remove(incoming)
     # Auxiliary failures are visible, and never discard a successful body take.
     notices=[];scene.sam_ellen.rig=rig
+    if json.loads(manifest.get('validation') or '{}').get('mode')=='mapped_fk':
+        notices.append('已按角色骨骼映射生成动作')
     try:
         switch_blink_video(scene,rig,previous_video,video)
     except Exception as exc:notices.append('眨眼：'+str(exc))
@@ -283,7 +294,10 @@ class V2Range(bpy.types.PropertyGroup):
 
 class V2Settings(bpy.types.PropertyGroup):
     video:StringProperty(name='动捕视频',subtype='FILE_PATH')
-    rig:PointerProperty(name='艾莲骨架',type=bpy.types.Object,poll=lambda s,o:o.type=='ARMATURE',update=rig_changed)
+    rig:PointerProperty(name='角色骨架',type=bpy.types.Object,poll=lambda s,o:character_target(s.id_data,o),update=rig_changed)
+    show_mapping:BoolProperty(name='角色骨骼映射',default=False)
+    map_role:EnumProperty(name='动捕部位',items=[(name,name,'') for name in BODY.values()],default='Head')
+    map_bone:StringProperty(name='角色骨骼')
     camera_mode:EnumProperty(name='拍摄机位',items=[('STATIC','固定机位','摄像机固定，角色负责位移'),('DYNAMIC','移动机位','复现连续单镜头的摄像机运动')],default='STATIC')
     framing:EnumProperty(name='构图',items=[('face','按视频脸部比例','脸部大小与位置优先'),('portrait','近景','更紧凑的自拍构图')],default='face')
     gaze_reference:IntProperty(name='看镜头标定帧',default=1,min=1,description='填写视频中明确看拍摄镜头的帧，30 帧/秒')
@@ -308,6 +322,13 @@ class V2Generate(bpy.types.Operator):
             if _job:raise ValueError('已有 V2 任务正在进行')
             import sam_ellen_bridge
             if sam_ellen_bridge._work:raise ValueError('旧动捕正在生成，请先完成或取消旧任务')
+            if rig is None:
+                candidates=[o for o in scene.objects if character_target(scene,o)]
+                selected=context.active_object
+                selected=selected.find_armature() if selected and selected.type=='MESH' else selected
+                if selected in candidates:rig=selected
+                elif len(candidates)==1:rig=candidates[0]
+                if rig:s.rig=rig
             validate(scene,rig)
             video=Path(bpy.path.abspath(s.video))
             if not video.is_file():raise ValueError('请选择存在的视频文件')
@@ -338,6 +359,22 @@ class V2Cancel(bpy.types.Operator):
     bl_idname='mocap_v2.cancel';bl_label='取消生成'
     def execute(self,context):
         if _job:(_job['directory']/'cancel').touch();context.scene.mocap_v2.status='正在停止后台任务；原动作保留'
+        return {'FINISHED'}
+
+
+class V2MapBone(bpy.types.Operator):
+    bl_idname='mocap_v2.map_bone';bl_label='保存部位映射';bl_options={'UNDO'}
+    def execute(self,context):
+        from character_rig import BODY
+        cfg=context.scene.mocap_v2
+        if not cfg.rig or cfg.map_role not in BODY.values():
+            self.report({'ERROR'},'请选择有效的动捕部位');return {'CANCELLED'}
+        if cfg.map_bone and cfg.map_bone not in cfg.rig.pose.bones:
+            self.report({'ERROR'},'角色骨骼不存在');return {'CANCELLED'}
+        values=dict(cfg.rig.get('mocap_v2_bone_map',{}))
+        if cfg.map_bone:values[cfg.map_role]=cfg.map_bone
+        else:values.pop(cfg.map_role,None)
+        cfg.rig['mocap_v2_bone_map']=values
         return {'FINISHED'}
 
 
@@ -392,6 +429,8 @@ class V2RefitHands(bpy.types.Operator):
             align_parts(scene,rig,tracks)
             from temporal_denoise import stabilize_final_hands
             stabilize_final_hands(scene,rig,tracks)
+            from part_projection import fit_box_depth
+            fit_box_depth(scene,rig,tracks)
             assist(scene,rig)
             old.use_fake_user=True
             from sam_ellen_phone_ranges import apply as apply_phone
@@ -415,7 +454,7 @@ def replace_current_lipsync(scene,filepath):
     if _job:raise ValueError('请先完成或取消 V2 动捕任务')
     rig=scene.mocap_v2.rig
     if not rig or not rig.animation_data or not rig.animation_data.action or not rig.get('mocap_v2_frame_count'):
-        raise ValueError('请先选择已有 V2 动作的艾莲骨架')
+        raise ValueError('请先选择已有 V2 动作的角色骨架')
     mesh=face_object(scene,rig)
     if mesh is None:raise ValueError('找不到当前 V2 角色的面部网格')
     selected=scene.ellen_expression_object
@@ -473,7 +512,14 @@ class V2Panel(bpy.types.Panel):
     def draw(self,context):
         scene=context.scene;s=scene.mocap_v2;layout=self.layout
         col=layout.column();col.enabled=not bool(_job)
-        for key in ('rig','video','camera_mode','framing','gaze_reference'):col.prop(s,key)
+        col.prop(s,'rig')
+        if s.rig:
+            col.prop(s,'show_mapping',icon='TRIA_DOWN' if s.show_mapping else 'TRIA_RIGHT',emboss=False)
+            if s.show_mapping:
+                col.prop(s,'map_role')
+                col.prop_search(s,'map_bone',s.rig.data,'bones')
+                col.operator('mocap_v2.map_bone')
+        for key in ('video','camera_mode','framing','gaze_reference'):col.prop(s,key)
         from sam_ellen_editing import draw_video_audio_options
         draw_video_audio_options(col,scene)
         col.operator('mocap_v2.generate',icon='TRACKING')
@@ -512,7 +558,7 @@ class V2Panel(bpy.types.Panel):
         col.label(text='表情请继续使用原表情插件',icon='INFO')
 
 
-CLASSES=(V2Range,V2Settings,V2Generate,V2Cancel,V2Assist,V2Import,V2RefitHands,V2AudioLipSync,V2EditRange,V2Log,V2Panel)
+CLASSES=(V2Range,V2Settings,V2Generate,V2Cancel,V2MapBone,V2Assist,V2Import,V2RefitHands,V2AudioLipSync,V2EditRange,V2Log,V2Panel)
 
 
 def register():

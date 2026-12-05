@@ -38,22 +38,26 @@ def source_track(face,K,width,height,reference):
         # MediaPipe iris indices: 468-472 are image-left eye, 473-477
         # image-right eye. Use the measured iris centre and eyelid frame;
         # blendshape eyeLook values are a prior, not the actual gaze.
-        for side,(suffix,iris_ids,inner,outer,up,down) in enumerate([
-                ('Left',range(468,473),33,133,159,145),
-                ('Right',range(473,478),362,263,386,374)]):
+        for suffix,iris_ids,inner,outer,up,down in [
+                ('Right',range(468,473),33,133,159,145),
+                ('Left',range(473,478),362,263,386,374)]:
             iris=np.nanmean(landmarks[list(iris_ids),:2],axis=0)
             uv=np.array([iris,landmarks[inner,:2],landmarks[outer,:2],landmarks[up,:2],landmarks[down,:2]])*[width,height]
             span=np.linalg.norm(uv[2]-uv[1])
+            # Lens direction is measured from the binocular midpoint, including
+            # during a wink. Closed lids still give valid eye-corner positions.
+            if np.isfinite(span) and span>=10:
+                centres.append((uv[1]+uv[2])/2)
             if not np.isfinite(uv).all() or span<10 or shapes.get('eyeBlink'+suffix,1)>.65:continue
             fraction=np.dot(uv[0]-uv[1],uv[2]-uv[1])/max(span*span,1e-6)
             vertical=np.dot(uv[0]-uv[3],uv[4]-uv[3])/max(np.linalg.norm(uv[4]-uv[3])**2,1e-6)
             if not -.1<fraction<1.1 or not -.2<vertical<1.2:continue
             # Relative to the labelled lens-contact frame, 0.5 is neutral.
             # The gains are deliberately bounded for anime eye travel.
-            yaw=np.radians(32)*(fraction-.5)*(1 if side==0 else -1)
-            pitch=np.radians(26)*(vertical-.5)
+            # Both eyelid spans run image-left to image-right. Image Y points down.
+            yaw=np.radians(32)*(fraction-.5)
+            pitch=-np.radians(26)*(vertical-.5)
             eyes.append(np.asarray(face['rotations'][t] @ Vector(direction_from_angles([yaw,pitch]).tolist())))
-            centres.append((uv[1]+uv[2])/2)
         if not eyes:continue
         # A single shared gaze prevents separate noisy detections producing
         # divergent left/right eyes. Obvious binocular disagreement is unknown.
@@ -90,13 +94,27 @@ def common_target(eye_centre,camera_position,camera_rotation,offset):
     return eye_centre+distance*(R@desired)
 
 
-def legacy_eye_rotation(head_delta,bone_rest,direction,limit_degrees=20.):
+def camera_target(eye_centre,camera,offset):
+    """Aim from a camera object without substituting the presentation camera."""
+    matrix=camera.matrix_world
+    return common_target(eye_centre,matrix.translation,matrix.to_3x3(),offset)
+
+
+def paired_iris_axis(axes):
+    # Mirrored offsets in stylised iris geometry are part of the neutral
+    # expression. Only the common offset should affect binocular gaze.
+    if 'L' in axes and 'R' in axes:
+        return (axes['L'] + axes['R']).normalized()
+    return Vector((0, -1, 0))
+
+
+def legacy_eye_rotation(head_delta,bone_rest,direction,limit_degrees=20.,rest_forward=None):
     """Same anatomical forward/rest-axis rule as sam_ellen_retarget.correct_gaze.
 
     Original legacy function uses the camera as target. V2 supplies a target
     inferred from the video instead. No iris projection or independent centering.
     """
-    forward=head_delta @ Vector((0,-1,0))
+    forward=head_delta @ (rest_forward if rest_forward is not None else Vector((0,-1,0)))
     swing=forward.rotation_difference(direction.normalized())
     if swing.angle>np.radians(limit_degrees):
         swing=Quaternion((1,0,0,0)).slerp(swing,float(np.radians(limit_degrees)/swing.angle))

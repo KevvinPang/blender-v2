@@ -2,6 +2,14 @@
 import numpy as np
 
 
+def facial_anchors(rig):
+    bones = rig.pose.bones
+    for eyes in (['eyeLf03Joint', 'eyeRt03Joint'], ['Eye_L', 'Eye_R']):
+        if all(name in bones for name in eyes):
+            return eyes + (['faceMdNoseJoint'] if 'faceMdNoseJoint' in bones else [])
+    raise ValueError(f'{rig.name} 缺少可用于构图的一对眼部定位骨')
+
+
 def dense_anchors(face_path,body_uv,width,height,fps=30.):
     data=np.load(face_path);p=np.asarray(data['landmarks'],float)[:,:,:2]*[width,height]
     if len(p)!=len(body_uv):raise ValueError('Face/root observations have different frame counts')
@@ -49,13 +57,16 @@ def refit_final_actor(scene,rig,uv,camera):
     from hand_refinement import intrinsics
     from calibrated_bridge import fit_translation
     original=scene.frame_current;shifts=[]
+    names = facial_anchors(rig)
+    indices = [1,2,0][:len(names)]
+    weights = np.array([1.,1.,.25][:len(names)])
     for t in range(len(uv)):
         scene.frame_set(t+1);bpy.context.view_layer.update()
         R=np.array(camera.matrix_world.to_3x3())@np.diag([1.,-1.,-1.])
         origin=np.array(camera.matrix_world.translation)
-        points=np.array([rig.matrix_world@rig.pose.bones[n].head for n in ['eyeLf03Joint','eyeRt03Joint','faceMdNoseJoint']])
+        points=np.array([rig.matrix_world@rig.pose.bones[n].head for n in names])
         pc=(points-origin)@R
-        shift_cv=fit_translation(pc,uv[t,[1,2,0]],intrinsics(scene,camera),np.array([1.,1.,.25]))
+        shift_cv=fit_translation(pc,uv[t,indices],intrinsics(scene,camera),weights)
         if np.min(pc[:,2]+shift_cv[2])<=.025:raise ValueError('Root face fit lies behind shot camera')
         shift=R@shift_cv
         local=Vector(shift)

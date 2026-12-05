@@ -1,12 +1,74 @@
 bl_info = {
-    'name':'FlowHMR 2 MMR', 'author':'小二, GPT', 'version':(1,3,1),
+    'name':'FlowHMR 2 MMR', 'author':'小二, GPT', 'version':(1,3,7),
     'blender':(3,6,0), 'location':'3D 视图 > 侧栏 > FlowHMR 2 MMR',
     'description':'将 FlowHMR 的单人或多人动作重定向到 MMR，保留原始时间和站位', 'category':'Animation',
 }
 
 import bpy
 from bpy.props import BoolProperty, IntProperty, IntVectorProperty, FloatProperty, FloatVectorProperty, StringProperty, EnumProperty, PointerProperty, CollectionProperty
-from . import mapping, runtime, baking, layers, presets, multiplayer
+from . import mapping, runtime, baking, layers, presets, multiplayer, visibility
+
+
+_AUTO_REVEAL_PENDING = set()
+
+
+def _resolve_control_rig(context, preferred):
+    for rig in (preferred, context.active_object):
+        if mapping.is_mmr(rig) and rig.name in context.scene.objects:
+            return rig
+
+    rigs = [obj for obj in context.scene.objects if mapping.is_mmr(obj)]
+    return rigs[0] if len(rigs) == 1 else None
+
+
+def schedule_control_reveal(context, rig):
+    """Reveal controls after the user enables the panel option."""
+    if not context.window or not context.area or context.area.type != 'VIEW_3D':
+        return
+
+    rig = _resolve_control_rig(context, rig)
+    if not mapping.is_mmr(rig):
+        return
+
+    window_id = context.window.as_pointer()
+    area_id = context.area.as_pointer()
+    request = (window_id, area_id, rig.name)
+    if request in _AUTO_REVEAL_PENDING:
+        return
+    _AUTO_REVEAL_PENDING.add(request)
+
+    def find_area():
+        window = next((item for item in bpy.context.window_manager.windows
+                       if item.as_pointer() == window_id), None)
+        if window is None:
+            return None, None
+        area = next((item for item in window.screen.areas
+                     if item.as_pointer() == area_id and item.type == 'VIEW_3D'), None)
+        return window, area
+
+    def reveal():
+        _AUTO_REVEAL_PENDING.discard(request)
+        window, area = find_area()
+        if area is None:
+            return None
+        rig = bpy.data.objects.get(request[2])
+        cfg = selected_settings(window.scene)
+        if rig is None or cfg is None or cfg.target != rig or not cfg.show_controls:
+            return None
+        try:
+            if not visibility.activate_in_view(window, area, rig):
+                raise RuntimeError('控制骨架在当前视口仍不可见，请检查视图层的集合限制。')
+        except (ReferenceError, RuntimeError, TypeError) as exc:
+            cfg.show_controls = False
+            cfg.last_message = str(exc)
+        return None
+
+    bpy.app.timers.register(reveal, first_interval=0.05)
+
+
+def control_display_changed(self,context):
+    if self.show_controls:
+        schedule_control_reveal(context,self.target)
 
 
 def armature_poll(self,obj):return obj.type=='ARMATURE'
@@ -47,6 +109,8 @@ def sync_deform_binding(cfg):
 
 def target_changed(self,context):
     sync_deform_binding(self)
+    if self.show_controls and mapping.is_mmr(self.target):
+        schedule_control_reveal(context,self.target)
 
 
 def deform_changed(self,context):
@@ -81,6 +145,7 @@ class MMRB_Settings(bpy.types.PropertyGroup):
     visibility:CollectionProperty(type=MMRB_Visibility)
     source:PointerProperty(name='源动作骨架',type=bpy.types.Object,poll=armature_poll,update=source_changed)
     target:PointerProperty(name='MMR 控制骨架',type=bpy.types.Object,poll=target_poll,update=target_changed,description='选择或更换 MMR 控制器后，自动查找并填入它绑定的 MMD 变形骨架')
+    show_controls:BoolProperty(name='自动显示可调骨骼',description='勾选后立即显示当前 MMR 的可调控制骨骼；更换目标骨架时会再次显示',default=False,update=control_display_changed)
     deform:PointerProperty(name='MMD 变形骨架',type=bpy.types.Object,poll=armature_poll,update=deform_changed,description='随 MMR 控制器选择自动填入；找不到绑定、存在多套候选或特殊绑定时可手动修正。用于骨轴标定、颈头比例微调和脚底定位')
     deform_notice:StringProperty(default='',options={'HIDDEN'})
     mode:EnumProperty(name='输入方式',items=[('SOURCE','源骨架重定向','从独立的 SMPL/FBX 骨架建立实时约束，不立即烘焙'),('EXISTING','接管现有动作','保留已有控制器动画，仅接管可调的颈头高度层')],default='SOURCE')
@@ -438,6 +503,8 @@ def draw_multi(layout,scene):
     if group.last_message:
         for i in range(0,len(group.last_message),25):layout.label(text=group.last_message[i:i+25])
     if cfg is not None:
+        control_row=layout.row();control_row.enabled=bool(cfg.target and mapping.is_mmr(cfg.target))
+        control_row.prop(cfg,'show_controls',text='自动显示可调骨骼',icon='BONE_DATA')
         if cfg.status=='PAUSED' and cfg.last_message:
             for i in range(0,len(cfg.last_message),25):layout.label(text=cfg.last_message[i:i+25])
         draw_mapping(layout,cfg)
@@ -462,6 +529,8 @@ class MMRB_PT_main(bpy.types.Panel):
         setup=l.column();setup.enabled=c.status=='NONE'
         setup.operator('mmrb.detect',icon='VIEWZOOM')
         setup.prop(c,'mode');setup.prop(c,'source');setup.prop(c,'target');setup.prop(c,'deform')
+        control_row=l.row();control_row.enabled=bool(c.target and mapping.is_mmr(c.target))
+        control_row.prop(c,'show_controls',text='自动显示可调骨骼',icon='BONE_DATA')
         if c.deform_notice:
             for i in range(0,len(c.deform_notice),22):setup.label(text=c.deform_notice[i:i+22],icon='INFO' if i==0 else 'NONE')
         if c.mode=='SOURCE':setup.prop(c,'auto_fk')

@@ -4,10 +4,25 @@ import unittest
 
 import numpy as np
 from body_hand_targets import map_hand
-from relative_hand_fit import expanded_segments
+from relative_hand_fit import expanded_segments, torso_depth_reference
 
 
 class BodyRelativeTargets(unittest.TestCase):
+    def test_depth_guard_requires_overlapping_visible_palm_and_front_depth(self):
+        body = np.tile([[450, 320], [250, 320], [415, 600], [285, 600]], (7, 1, 1))
+        rig = np.tile([[0.1, 0, 1], [-0.1, 0, 1], [0, .25, 1], [0, .25, 1]], (7, 1, 1))
+        pixels = np.tile([350., 410.], (7, 21, 1))
+        points = np.tile([0., .1, .89], (7, 21, 1))
+        pixels[1, :, 1] = 250  # Raised hand
+        pixels[2, :, 0] = 520  # Hand beside the body
+        pixels[3, [0, 5, 9]] = np.nan
+        points[4, :, 2] = 1.08  # Upstream hand already on the far side
+        rig[5, 0, 2] = 1.3  # Shoulders nearly along the viewing direction
+        body[6, 2:] = body[6, :2]  # Degenerate torso anchors
+        depth = torso_depth_reference(pixels, [720, 1280], body, rig, points)
+        self.assertAlmostEqual(depth[0], 1)
+        self.assertTrue(np.isnan(depth[1:]).all())
+
     def test_whole_body_similarity_without_face(self):
         # Move the palm from the chest, across the hips and down to the ankles.
         n = 25

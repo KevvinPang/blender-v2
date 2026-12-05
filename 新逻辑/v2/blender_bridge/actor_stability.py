@@ -27,6 +27,8 @@ def stabilize_actor_projection(scene,rig,count,background_path=None,*,image_scal
     import bpy
     from mathutils import Vector
     from hand_refinement import intrinsics
+    from actor_observations import facial_anchors
+    eye_names=facial_anchors(rig)[:2] if eye_target is not None else []
     action=rig.animation_data.action
     if action.get('v2_actor_projection_stability')==2:return {'already_applied':True}
     fps=scene.render.fps/scene.render.fps_base
@@ -42,7 +44,7 @@ def stabilize_actor_projection(scene,rig,count,background_path=None,*,image_scal
         frames.append((cv,R,K,np.array(rig.location)))
         if eye_target is not None:
             eye=np.mean([np.array(rig.matrix_world@rig.pose.bones[name].head)
-                for name in ('eyeLf03Joint','eyeRt03Joint')],axis=0)
+                for name in eye_names],axis=0)
             eyes.append(R.T@(eye-np.array(cam.matrix_world.translation)))
     raw=np.array(samples)
     background=None;confidence=None

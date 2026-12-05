@@ -3,7 +3,7 @@
 适用于 Windows、NVIDIA CUDA 和 Blender 5.2.2。右侧「动捕」面板从单人视频生成艾莲骨架动作、镜头和可选音轨。固定机位保持镜头固定，移动机位估计镜头轨迹。手部结合逐帧检测、HaMeR 指形、CoTracker 边缘追踪和最终曲线稳定处理。声音口型和表情分别编辑。
 
 - [所需模型、下载入口与放置位置](docs/MODELS.md)
-- [FlowHMR 2 MMR v1.3.1 安装包](addons/FlowHMR_2_MMR_v1.3.1.zip) · [插件源码和许可证](addons/mmr_motion_bridge/)
+- [FlowHMR 2 MMR v1.3.7 安装包](addons/FlowHMR_2_MMR_v1.3.7.zip) · [插件源码和许可证](addons/mmr_motion_bridge/)
 - [动捕面板](tools/mocap_v2.py) · [后台任务与各阶段调用顺序](新逻辑/v2/jobs/blender_job.py) · [艾莲重定向](新逻辑/v2/blender_bridge/calibrated_bridge.py)
 
 ## 恢复运行环境
@@ -19,7 +19,7 @@
 
 ## FlowHMR 2 MMR 动作微调
 
-在 Blender 的「偏好设置 → 插件 → 从磁盘安装」选择上面的 ZIP 并启用。已有艾莲 MMR 工程可在「FlowHMR 2 MMR」面板使用「接管现有动作」和「建立实时预览」。从普通角色骨架创建 MMR 控制骨架还需 MikuMikuRig 和 Rigify。MMR 调整在动捕生成后单独进行。
+在 Blender 的「偏好设置 → 插件 → 从磁盘安装」选择上面的 ZIP 并启用。已有艾莲 MMR 工程可在「FlowHMR 2 MMR」面板使用「接管现有动作」和「建立实时预览」，勾选「自动显示可调骨骼」可显示并选中对应控制骨骼。从普通角色骨架创建 MMR 控制骨架还需 MikuMikuRig 和 Rigify。MMR 调整在动捕生成后单独进行。
 
 ## 验证与许可
 

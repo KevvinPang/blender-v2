@@ -94,6 +94,14 @@ WINK_CLOSE_PREFIX = 'ExpressionWinkClose_'
 BLINK_SIDES = (('BOTH','双眼','两只眼睛同时眨眼'),
                ('LEFT','左眼','角色自身左眼；正面看位于画面右侧'),
                ('RIGHT','右眼','角色自身右眼；正面看位于画面左侧'))
+# Legacy face actions can carry a fixed brooding pose in their saved shape-key
+# values. It is a useful explicit preset, but should not leak into other poses
+# as the neutral baseline. Mouth, blink, and unrelated expression animation stay
+# sourced from the original action.
+ELLEN_CORE_NEUTRALIZED_BASELINE = frozenset((
+    '怒り', '怒り目', '怒り目２', 'じと目', '下', '口角下げ',
+    'Ellen_ForeheadShadow', 'Ellen_CoreAngryBrows', 'Ellen_CoreFrown',
+))
 BLINK_EYE_CONTROLS = (BLINK_CONTROL, 'ウィンク２右', 'ウィンク２', 'ウィンク右',
     'ウィンク', '笑い', 'びっくり右', 'びっくり左', 'じと目', '怒り目', '怒り目２',
     '悲しむ', '眼角下', REFERENCE_CONTROLS[0], SIDE_GLANCE_CONTROL,
@@ -685,6 +693,8 @@ def rebuild(scene):
             samples[0], samples[-1] = curve.evaluate(first), curve.evaluate(last)
             smoothed[name] = positions, samples
     def source_value(name, frame):
+        if is_ellen_core(face_object(scene)) and name in ELLEN_CORE_NEUTRALIZED_BASELINE:
+            return 0.0
         if name in smoothed:
             positions, samples = smoothed[name]
             return float(np.interp(frame, positions, samples))
@@ -709,6 +719,20 @@ def rebuild(scene):
         ad.action = action
         if base_slot:
             ad.action_slot = next(slot for slot in action.slots if slot.handle == base_slot.handle)
+        # Remove only the legacy brooding baseline from the generated copy.
+        # The source backup remains intact, and explicit brooding/angry segments
+        # below still write their own values into the new action.
+        if is_ellen_core(face_object(scene)):
+            reset_paths = {keys.key_blocks[name].path_from_id('value')
+                           for name in ELLEN_CORE_NEUTRALIZED_BASELINE
+                           if name in keys.key_blocks}
+            for curve in action_curves(action, ad.action_slot):
+                if curve.data_path not in reset_paths:
+                    continue
+                curve.keyframe_points.clear()
+                while curve.modifiers:
+                    curve.modifiers.remove(curve.modifiers[0])
+                curve.mute = False
         # Adjust the copied source too: speech in gaps and outside expression
         # intervals belongs to the same controls. Start from the original
         # backup so neither gain nor temporal smoothing compounds on reapply.

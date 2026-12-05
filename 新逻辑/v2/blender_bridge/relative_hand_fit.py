@@ -9,6 +9,42 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 
+PALM = np.array([0, 5, 9, 13, 17])
+
+
+def torso_depth_reference(raw, size, body_uv, body_points, hand):
+    """Use observed palms inside the shoulder/hip region with a clear depth lead."""
+    left, right = body_uv[:, 0], body_uv[:, 1]
+    shoulders = (left + right) * 0.5
+    across = left - right
+    down = body_uv[:, 2:4].mean(axis=1) - shoulders
+    palm = raw[:, PALM]
+    offset = palm.mean(axis=1) - shoulders
+
+    def cross(a, b):
+        return a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+
+    area = cross(across, down)
+    span = np.linalg.norm(across, axis=1)
+    length = np.linalg.norm(down, axis=1)
+    usable = (span > 8) & (length > 8) & (abs(area) > 0.4 * span * length)
+    denom = np.where(usable, area, np.nan)
+    lateral = cross(offset, down) / denom
+    height = cross(across, offset) / denom
+    visible = ((palm >= 0) & (palm <= size)).all(axis=2).sum(axis=1) >= 3
+    axis = body_points[:, 0] - body_points[:, 1]
+    width = np.linalg.norm(axis, axis=1)
+    center = body_points[:, :2, 2].mean(axis=1)
+    hip_depth = body_points[:, 2:4, 2].mean(axis=1)
+    depth = center + lateral * axis[:, 2] + height * (hip_depth - center)
+    supported = (
+        visible & (abs(lateral) < 0.48) & (height >= 0) & (height <= 0.85)
+        & (width > 1e-6) & (abs(axis[:, 2]) < 0.65 * width)
+        & (hand[:, PALM, 2].mean(axis=1) < depth - 0.15 * width)
+    )
+    return np.where(supported, depth, np.nan)
+
+
 def expanded_segments(qualified, padding, minimum_length):
     """Add smooth entry/exit spans and bridge only nearby supported spans."""
     qualified = np.asarray(qualified, dtype=bool)
@@ -74,6 +110,7 @@ def solve(
         rate,
     )
     qual = valid & ((raw >= 0) & (raw <= size)).all(2).any(1)
+    torso_depth = torso_depth_reference(raw, size, body_uv * factor, body_points, p[:, 3:])
     turn = np.tile(np.eye(3), (len(p), 4, 1, 1))
     active = np.zeros(len(p), bool)
     fade = max(1, round(8 * rate))
@@ -82,9 +119,11 @@ def solve(
         print("segment", start + 1, end, flush=True)
         params = []
         prior = np.zeros(9)
+        contact_prior = None
         for t in range(start, end):
             if not qual[t]:
                 params.append(np.full(9, np.nan))
+                contact_prior = None
                 continue
             c, a, e, w = p[t, :4]
             flex = np.arccos(np.clip(unit(e - a) @ unit(w - e), -1, 1))
@@ -93,7 +132,7 @@ def solve(
             weight[[0, 5, 8, 9, 17]] = [1.8, 1.6, 3.3, 1.3, 1.3]
             weight *= np.where(((raw[t] >= 0) & (raw[t] <= size)).all(1), 1, 0.25)
 
-            def residual(x, frame=t, point_weight=weight, previous=prior):
+            def residual(x, frame=t, point_weight=weight, previous=prior, depth_scale=None):
                 hp, _, _ = pose(x, p[frame])
                 pix = (
                     hp[:, :2]
@@ -101,11 +140,15 @@ def solve(
                     * K[frame, [0, 1], [0, 1]]
                     + K[frame, :2, 2]
                 )
-                return np.r_[
+                errors = np.r_[
                     ((pix - target[frame]) * point_weight[:, None]).ravel(),
                     x * np.array([44, 44, 12, 12, 12, 42, 24, 24, 24]),
                     (x - previous) * 60,
                 ]
+                if depth_scale is None:
+                    return errors
+                depth_error = hp[PALM, 2] - p[frame, 3 + PALM, 2]
+                return np.r_[errors, depth_scale * depth_error]
 
             lo = np.array(
                 [
@@ -129,7 +172,24 @@ def solve(
                 residual, np.clip(prior, lo, hi), bounds=(lo, hi), max_nfev=45
             )
             prior = result.x
-            params.append(prior)
+            fitted_hand = pose(prior, p[t])[0]
+            if fitted_hand[PALM, 2].mean() > torso_depth[t]:
+                # The image fit crossed the torso. Recover the measured front
+                # depth while allowing the elbow to bend to reach the same pixels.
+                seed = np.zeros(9) if contact_prior is None else contact_prior
+                lo[5], hi[5] = 0.10 - flex, 2.82 - flex
+                depth_scale = 3.0 * K[t, 1, 1] / max(w[2], 0.045)
+
+                def contact_residual(x):
+                    return residual(x, previous=seed, depth_scale=depth_scale)
+
+                contact_prior = least_squares(
+                    contact_residual, np.clip(seed, lo, hi), bounds=(lo, hi), max_nfev=45
+                ).x
+                params.append(contact_prior)
+            else:
+                contact_prior = None
+                params.append(prior)
         params = np.array(params)
         supported = np.flatnonzero(np.isfinite(params[:, 0]))
         for j in range(params.shape[1]):

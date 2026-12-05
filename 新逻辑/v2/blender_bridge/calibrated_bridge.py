@@ -4,19 +4,18 @@ from pathlib import Path
 import numpy as np
 import bpy
 from mathutils import Matrix,Vector,Quaternion
-from face_controls import load_face, head_target, apply_face, correct_head_roll
+from face_controls import load_face, head_target, apply_face_pose, apply_gaze, correct_head_roll
 from temporal_denoise import apply_to_scene as denoise_final_motion
+from character_rig import BODY as MAP
 from presentation_camera import activate_take_camera, ensure_presentation_camera
 
 C=np.array([[1.,0.,0.],[0.,0.,-1.],[0.,1.,0.]])
 F=np.diag([1.,-1.,-1.])
-MAP={0:'Waist',3:'UpperBody',6:'UpperBody1',9:'UpperBody2',12:'Neck',15:'Head',
-     13:'Shoulder_L',14:'Shoulder_R',16:'Arm_L',17:'Arm_R',18:'Elbow_L',19:'Elbow_R',20:'Wrist_L',21:'Wrist_R'}
 OUT={3:6,6:9,9:12,12:15,13:16,14:17,16:18,17:19,18:20,19:21,20:25,21:40}
 for side,start in [('L',22),('R',37)]:
     for fidx,name in enumerate(['IndexFinger','MiddleFinger','LittleFinger','RingFinger','Thumb']):
         for k in range(3):
-            j=start+fidx*3+k;MAP[j]=f'{name}{k if name=="Thumb" else k+1}_{side}'
+            j=start+fidx*3+k
             if k<2:OUT[j]=j+1
 
 def aa(v):
@@ -518,12 +517,15 @@ def main():
         reference_eyes=obs['keypoints_2d'][ref,[1,2]]
         image_scale=float(args.portrait_eye_span*width/np.linalg.norm(reference_eyes[0]-reference_eyes[1]))
         image_offset=np.array([width*.5,height*args.portrait_eye_height])-reference_eyes.mean(0)*image_scale
-    from actor_observations import dense_anchors,refit_final_actor
+    from actor_observations import dense_anchors,refit_final_actor,facial_anchors
     placement_uv=np.array(obs['keypoints_2d']).copy();placement_report={'dense_face_used':False}
     if args.face_observations:
         placement_uv,placement_report=dense_anchors(args.face_observations,placement_uv,width,height,float(motion['mocap_framerate']))
     composition_uv=placement_uv*image_scale+image_offset
-    s=bpy.context.scene;s.frame_set(1);rig=bpy.data.objects[args.rig_name]
+    from character_rig import resolve, detailed, eye_bones
+    s=bpy.context.scene;s.frame_set(1);rig=s.objects[args.rig_name]
+    mapped=resolve(rig)
+    full=detailed(rig,mapped)
     accepted_hands=None;accepted_tracks=None
     previous_tracks_path=Path(rig.get('mocap_v2_hand_tracks',''))
     if (args.preserve_hand_presentation and previous_tracks_path.is_file() and rig.animation_data and rig.animation_data.action and s.camera
@@ -538,8 +540,10 @@ def main():
     rig['mocap_v2_frame_count']=T
     base_world=rig.matrix_world.copy();base_location=rig.location.copy()
     rig.animation_data_clear();rig.animation_data_create().action=bpy.data.actions.new('V2 Calibrated Absolute FK')
-    active=set(MAP.values())
-    if face is not None:active.update(['Eyes','Eye_L','Eye_R'])
+    active=set(mapped.values())
+    eyes = eye_bones(rig) if face is not None else {}
+    active.update(b.name for b in eyes.values())
+    if full and face is not None:active.add('Eyes')
     for name in list(active):
         b=rig.pose.bones.get(name)
         if b is None:raise ValueError(f'Missing mapped bone {name}')
@@ -554,8 +558,8 @@ def main():
             if keys.animation_data and not args.preserve_expressions:keys.animation_data_clear()
     bpy.context.view_layer.update()
     restR={b.name:np.asarray(b.bone.matrix_local.to_3x3()) for b in rig.pose.bones}
-    invmap={name:j for j,name in MAP.items()};corrections={}
-    for j,name in MAP.items():
+    invmap={name:j for j,name in mapped.items()};corrections={}
+    for j,name in mapped.items():
         b=rig.pose.bones[name]
         if j in (0,15):correction=np.eye(3)
         else:
@@ -615,12 +619,20 @@ def main():
             hand_valid=fingers['valid']
         if hand_valid.shape!=(T,2):
             raise ValueError('HaMeR frame count does not match the animation')
-    hand_data,hand_stats,hand_blends,wrist_goals,hand_tracks=hand_targets(
-        args.hands,rig,T,hand_rig_R,K,width,height,obs['keypoints_2d'],face,parts,hand_valid,args.working_video,fps)
-    anchors=['eyeLf03Joint','eyeRt03Joint','faceMdNoseJoint','Arm_L','Arm_R']
+    hand_data,hand_stats,hand_blends,wrist_goals,hand_tracks=({}, {}, {}, {}, {})
+    if full:
+        hand_data,hand_stats,hand_blends,wrist_goals,hand_tracks=hand_targets(
+            args.hands,rig,T,hand_rig_R,K,width,height,obs['keypoints_2d'],face,parts,hand_valid,args.working_video,fps)
+    try:
+        face_names=facial_anchors(rig)
+    except ValueError:
+        face_names=[]
+    anchors=face_names+[mapped[16],mapped[17]]
     # This close crop has shoulders partly outside the frame. Their inferred
     # width must not outweigh visible face anchors and force an extreme zoom.
-    anchor_obs=[1,2,0,5,6];weights=np.array([1.,1.,.25,0.,0.])
+    anchor_obs=[1,2,0][:len(face_names)]+[5,6]
+    weights=np.array([1.,1.,.25][:len(face_names)]+([0.,0.] if face_names else [1.,1.]))
+    chest=mapped.get(9) or mapped.get(6) or mapped.get(3) or mapped[15]
     points=[];heads=[];chests=[];direction_errors=[];prev={};hand_prev={}
     ordered=sorted(rig.pose.bones,key=lambda b:len(b.parent_recursive))
     for t in range(T):
@@ -631,12 +643,12 @@ def main():
             inherited=(actualR[parent.name]@restR[parent.name].T@B) if parent else B
             if b.name in invmap:
                 j=invmap[b.name];D=C@G[t,j]@C.T@corrections[j]@B
-                if b.name.startswith(('Wrist_','Thumb','IndexFinger','MiddleFinger','RingFinger','LittleFinger')):
+                if full and b.name.startswith(('Wrist_','Thumb','IndexFinger','MiddleFinger','RingFinger','LittleFinger')):
                     # An unobserved hand has no reliable global wrist/finger
                     # twist. Use the parent-relative rest pose as the fallback;
                     # the track's exit tail retains the last visible gesture.
                     D=inherited.copy()
-                if b.name.startswith(('Arm_','Elbow_')):
+                if full and b.name.startswith(('Arm_','Elbow_')):
                     side=b.name[-1]
                     evidence=hand_blends.get((t,'Wrist_'+side),0.)
                     elbow_index=7 if side=='L' else 8
@@ -697,13 +709,13 @@ def main():
             observed=np.asarray(rig.pose.bones[name].matrix.to_3x3().normalized())
             direction_errors.append(float(np.degrees(np.arccos(np.clip((np.trace(observed.T@D)-1)/2,-1,1)))))
         points.append([list(base_world@rig.pose.bones[n].head) for n in anchors])
-        heads.append([list(base_world@rig.pose.bones[n].head) for n in MAP.values()])
-        chests.append(list(base_world@rig.pose.bones['UpperBody2'].head))
+        heads.append([list(base_world@rig.pose.bones[n].head) for n in mapped.values()])
+        chests.append(list(base_world@rig.pose.bones[chest].head))
     if max(direction_errors)>.25:raise RuntimeError(f'Retarget orientation check failed: {max(direction_errors):.3f} degrees')
     points=np.asarray(points);origin=np.asarray(base_world.translation)
     trans0=fit_translation((points[0]-origin)@cv_rotation.T,composition_uv[0,anchor_obs],K[0],weights)
     framing_depth_ratio=1.
-    if args.framing=='chest_crop':
+    if args.framing=='chest_crop' and face_names:
         eye=points[0,:2].mean(0);eye_uv=obs['keypoints_2d'][0,[1,2]].mean(0)
         crop_points=(np.array([eye,chests[0]])-origin)@cv_rotation.T
         crop_uv=np.array([eye_uv,[eye_uv[0],height*1.02]])
@@ -736,7 +748,7 @@ def main():
         for path in ['lens','shift_x','shift_y']:cd.keyframe_insert(data_path=path,frame=t+1)
         Rc=F@solve_mat[:3,:3].T;pc=(points[t]-origin)@Rc.T
         tr=fit_translation(pc,composition_uv[t,anchor_obs],K[t],weights)
-        if args.framing=='chest_crop':
+        if args.framing=='chest_crop' and face_names:
             eye_relative=pc[:2].mean(0)
             eye_uv=obs['keypoints_2d'][t,[1,2]].mean(0)
             eye_depth=(eye_relative[2]+tr[2])*framing_depth_ratio
@@ -759,7 +771,7 @@ def main():
         pc=(points[t]+locations[t]-mat[:3,3])@Rc.T
         uv=pc[:,:2]/pc[:,2:3]*np.array([K[t,0,0],K[t,1,1]])+K[t,:2,2]
         errors.append(np.linalg.norm(uv-composition_uv[t,anchor_obs],axis=1))
-    if args.framing=='portrait':
+    if args.framing=='portrait' and face_names:
         # Resize the displayed shot after actor translation has been solved.
         # Moving both camera and rig together preserves scale, which was why
         # the previous implementation still rendered an oversized face.
@@ -814,8 +826,22 @@ def main():
             framing_camera.keyframe_insert(data_path='location',frame=frame)
             framing_camera.keyframe_insert(data_path='rotation_quaternion',frame=frame)
         s.camera=framing_camera
+    if not full:
+        report={'frames':T,'mode':'mapped_fk','mapped_bones':mapped,'anchor_names':anchors,
+                'orientation_max_deg':max(direction_errors)}
+        report['face_animation'] = apply_gaze(s,rig,face,key_quat,K,(height,width),
+            args.gaze_reference_frame,args.gaze_mode,source_camera=cam,head_name=mapped[15],eyes=eyes)
+        s['mocap_v2_validation']=json.dumps(report)
+        output.with_suffix('.validation.json').write_text(json.dumps(report,ensure_ascii=False),encoding='utf8')
+        np.savez_compressed(output.with_suffix('.diagnostics.npz'),bone_names=list(mapped.values()),
+                            target_heads=heads,camera_to_world=camera_matrices,K=K)
+        s.camera['character_director_camera']=True
+        ensure_presentation_camera(s)
+        s.frame_set(1)
+        bpy.ops.wm.save_as_mainfile(filepath=str(output))
+        return
     print('V2_PROGRESS 头眼视线与连续性处理',flush=True)
-    face_report=apply_face(s,rig,face,key_quat,K,(height,width),args.gaze_reference_frame,args.gaze_mode,args.head_mode,args.preserve_expressions)
+    face_report=apply_face_pose(s,rig,face,key_quat,args.head_mode,args.preserve_expressions)
     from brow_motion import bake_brows
     face_report['brows_driven'] = bake_brows(s,rig,face)
     shape_owners=[o.data.shape_keys for o in s.objects if o.type=='MESH' and o.data.shape_keys
@@ -862,6 +888,8 @@ def main():
         image_scale=image_scale,image_offset=image_offset,
         eye_target=composition_uv[:,[1,2]].mean(axis=1) if face is not None and placement_report.get('dense_face_used') else None,
         eye_valid=face['valid'] if face is not None else None)
+    face_report.update(apply_gaze(s,rig,face,key_quat,K,(height,width),
+                                  args.gaze_reference_frame,args.gaze_mode,source_camera=cam))
     s['mocap_v2_camera_track']=str(Path(args.camera_track).resolve())
     if background_path:s['mocap_v2_background_motion']=background_path
     from hand_refinement import apply as refine_hands, evaluate as evaluate_hands, save_tracks

@@ -30,6 +30,7 @@ def estimate(video, output):
             ok, frame = capture.read()
             if not ok:
                 break
+            frame_size = frame.shape[:2]
             detected = detector.track(frame, conf=.2, persist=True, device=0, verbose=False)[0].boxes
             row = np.full((2, 4), np.nan, np.float32)
             for side in (0, 1):
@@ -62,7 +63,10 @@ def estimate(video, output):
                 pose = torch.from_numpy(rotations[frames, side])
                 points[frames, side] = mano(hand_pose=pose, global_orient=torch.eye(3).expand(len(frames),1,3,3),
                                             pose2rot=False).joints.numpy()
-    np.savez_compressed(output, points=points, valid=valid)
+    height, width = frame_size
+    boxes_uv = np.asarray(boxes, dtype=np.float32) / np.array(
+        [width, height, width, height], dtype=np.float32)
+    np.savez_compressed(output, points=points, valid=valid, boxes_uv=boxes_uv)
     print('V2_PROGRESS HaMeR 左右手有效帧', valid.sum(axis=0).tolist(), flush=True)
 
 

@@ -105,7 +105,7 @@ ELLEN_CORE_PRESETS = {
         'Ellen_ShowTeeth': 1, 'Ellen_ForeheadShadow': .4}),
     'ellen_core_smug': ('得意 / 单边坏笑', {
         'じと目': .6, '上左': 1, '上右': .05,
-        CORE_SMIRK: 1, SIDE_GLANCE_CONTROL: .45}),
+        SIDE_GLANCE_CONTROL: .45}),
 }
 # Keep requested entries from the original 24-expression catalog as
 # explicit choices on the revised Ellen profile.  They use the authored

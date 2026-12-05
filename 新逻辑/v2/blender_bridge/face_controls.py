@@ -9,36 +9,38 @@ from mathutils import Matrix, Quaternion, Vector
 from bpy_extras.object_utils import world_to_camera_view
 
 
-def visual_iris_bias(scene, rig, meshes):
-    """Calibrate the character's eye-bone axis to its visible iris plane.
-
-    The MMD eye bone pivots are above the rendered iris centre. Without this
-    one-time correction a mathematically correct camera ray puts the iris high
-    in the eyelid opening, especially in a close crop.
-    """
-    cam=scene.camera;slots_by_mesh=[];centres={}
-    for mesh in meshes:
-        slots={i for i,m in enumerate(mesh.data.materials) if m and m.name.rsplit('|',1)[-1].strip().split('.')[0]=='目'}
-        transform=rig.matrix_world.inverted()@mesh.matrix_world
-        for side in ['L','R']:
-            group=mesh.vertex_groups.get('Eye_'+side)
-            if group is None:continue
-            polys=[p for p in mesh.data.polygons if p.material_index in slots and
-                   all(any(g.group==group.index and g.weight>.95 for g in mesh.data.vertices[i].groups) for i in p.vertices)]
-            area=sum(p.area for p in polys)
-            if area>1e-9:centres[side]=transform@(sum((p.center*p.area for p in polys),Vector())/area)
-    def project(point):
-        q=cam.matrix_world.inverted()@(rig.matrix_world@point)
-        return np.array([q.x/-q.z,q.y/-q.z])
-    values=[]
-    for side,prefix in [('L','eyeLf'),('R','eyeRt')]:
-        if side not in centres:continue
-        up=project(rig.pose.bones[prefix+'03Joint'].head);lo=project(rig.pose.bones[prefix+'07Joint'].head)
-        values.append((up+lo)/2-project(centres[side]))
-    if not values:return np.zeros(2)
-    # target offsets are camera angular coordinates; clamp pathological mesh
-    # group assignments instead of creating a large eye correction.
-    return np.clip(np.mean(values,axis=0),[-.12,-.12],[.12,.12])
+def iris_rest_axes(scene, rig, eyes=None):
+    """Recover the visible iris direction in armature rest space per eye."""
+    axes = {}
+    if eyes is None:
+        from character_rig import eye_bones
+        eyes = eye_bones(rig)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for mesh in scene.objects:
+        if mesh.type != 'MESH' or mesh.find_armature() != rig:
+            continue
+        obj = mesh.evaluated_get(depsgraph)
+        slots = {i for i, mat in enumerate(obj.data.materials)
+                 if mat and mat.name.rsplit('|', 1)[-1].strip().split('.')[0] == '目'}
+        if not slots:
+            continue
+        transform = rig.matrix_world.inverted() @ obj.matrix_world
+        for side, eye in eyes.items():
+            group = mesh.vertex_groups.get(eye.name)
+            if group is None:
+                continue
+            polygons = [p for p in obj.data.polygons if p.material_index in slots and
+                        all(any(g.group == group.index and g.weight > .95
+                                for g in obj.data.vertices[i].groups) for i in p.vertices)]
+            area = sum(p.area for p in polygons)
+            if area < 1e-9:
+                continue
+            centre = transform @ (sum((p.center * p.area for p in polygons), Vector()) / area)
+            rest = eye.bone.matrix_local @ eye.matrix.inverted_safe() @ centre
+            axis = (rest - eye.bone.head_local).normalized()
+            if axis.dot(Vector((0, -1, 0))) > np.cos(np.radians(30)):
+                axes[side] = axis
+    return axes
 
 
 def load_face(path, count):
@@ -134,8 +136,7 @@ def correct_head_roll(scene, rig, face, frame):
     return q, float(np.degrees(delta))
 
 
-def apply_face(scene, rig, face, key_quat, K, image_size, reference_frame, gaze_mode='video', head_mode='body', preserve_expressions=False):
-    from gaze_transfer import source_track, common_target, legacy_eye_rotation
+def apply_face_pose(scene, rig, face, key_quat, head_mode, preserve_expressions):
     if face is None:
         return {'mode': 'not_requested'}
     meshes = [o for o in scene.objects if o.type == 'MESH' and o.data.shape_keys
@@ -143,16 +144,8 @@ def apply_face(scene, rig, face, key_quat, K, image_size, reference_frame, gaze_
     # The legacy gaze feature never resets the character's facial styling.
     # Only the channels explicitly supplied by this video are replaced below.
     defaults={m.name:{k.name:k.value for k in m.data.shape_keys.key_blocks} for m in meshes}
-    height,width=image_size
-    if gaze_mode=='video':
-        if reference_frame is None:raise ValueError('Video gaze needs a labelled lens-contact reference frame')
-        offsets,reliability,tracking=source_track(face,K,width,height,reference_frame-1)
-    else:
-        offsets=np.zeros((len(face['valid']),2));reliability=np.ones(len(offsets))
-        tracking={'calibration':'legacy always-camera reference, not video gaze'}
-    previous={};rotations=[];aim_errors=[];targets=[];head_angles=[]
-    scene.frame_set(1);bpy.context.view_layer.update()
-    visual_bias=visual_iris_bias(scene,rig,meshes)
+    previous = {}
+    head_angles = []
     for t in range(len(face['valid'])):
         scene.frame_set(t+1)
         head=rig.pose.bones['Head']
@@ -166,29 +159,6 @@ def apply_face(scene, rig, face, key_quat, K, image_size, reference_frame, gaze_
                 key_quat(head, q, t+1, previous)
                 head_angles.append(abs(roll_delta))
                 bpy.context.view_layer.update()
-        head_delta=head.matrix.to_quaternion() @ head.bone.matrix_local.to_quaternion().inverted()
-        eye_centre=sum((rig.matrix_world @ rig.pose.bones[n].head for n in ['Eye_L','Eye_R']),Vector())*.5
-        target=common_target(eye_centre,scene.camera.matrix_world.translation,
-                             scene.camera.matrix_world.to_3x3(),offsets[t]+visual_bias)
-        targets.append(target.tolist())
-        target_rig=rig.matrix_world.inverted() @ Vector(target.tolist())
-        for side in ['L','R']:
-            bone=rig.pose.bones['Eye_'+side]
-            direction=target_rig-bone.head
-            desired,angle=legacy_eye_rotation(head_delta,bone.bone.matrix_local.to_quaternion(),direction)
-            neutral=head_delta @ bone.bone.matrix_local.to_quaternion()
-            if neutral.dot(desired)<0:desired.negate()
-            desired=neutral.slerp(desired,float(reliability[t]))
-            # Use Blender's bone transform conversion, as in the legacy driver,
-            # so rest roll / inherited transforms are not replaced by screen axes.
-            matrix=desired.to_matrix().to_4x4();matrix.translation=bone.head
-            parent=bone.parent
-            q=bone.bone.convert_local_to_pose(matrix,bone.bone.matrix_local,invert=True,
-                parent_matrix=parent.matrix,parent_matrix_local=parent.bone.matrix_local).to_quaternion().normalized()
-            key_quat(bone,q,t+1,previous)
-            rotations.append(angle)
-            achieved=desired @ bone.bone.matrix_local.to_quaternion().inverted() @ Vector((0,-1,0))
-            aim_errors.append(float(np.degrees(achieved.angle(direction))))
         valid=face['valid'][t];shapes=face['shapes'][t] if valid else {};weight=face['weights'][t]
         for mesh in ([] if preserve_expressions else meshes):
             keys=mesh.data.shape_keys.key_blocks;base=defaults[mesh.name]
@@ -200,15 +170,96 @@ def apply_face(scene, rig, face, key_quat, K, image_size, reference_frame, gaze_
             for name,value in values.items():
                 if name in keys:
                     keys[name].value=value;keys[name].keyframe_insert(data_path='value',frame=t+1)
-    return {'mode':gaze_mode,
-            'head_source':('camera-facing +Z head with body pose as smoothed prior'
-                           if head_mode=='face' else 'FlowHMR body head rotation preserved'),
-            'head_mode':head_mode,
-            'eye_solver':'legacy anatomical eye rotation; one shared 3D target',
-            'facial_style':'preserved input styling; observed blinks and jaw opening',
-            'observed_face_frames':int(face['valid'].sum()),
-            'head_camera_correction_max_deg':max(head_angles) if head_angles else 0.,
-            'eye_rotation_max_deg':max(rotations),'eye_target_error_max_deg':max(aim_errors),
-            'source_gaze':tracking,'visual_iris_bias_camera':visual_bias.tolist(),'target_world':targets,
-            'limitations':['gaze angles are estimates, not calibrated clinical eye tracking',
-                           '20 degree legacy eye limit can constrain extreme glances']}
+    return {'head_mode': head_mode, 'observed_face_frames': int(face['valid'].sum()),
+            'head_source': ('camera-facing +Z head with body pose as smoothed prior'
+                            if head_mode == 'face' else 'FlowHMR body head rotation preserved'),
+            'facial_style': 'preserved input styling; observed blinks and jaw opening',
+            'head_camera_correction_max_deg': max(head_angles, default=0.)}
+
+
+def gaze_pitch_calibration(rig):
+    if 'mocap_v2_gaze_pitch_deg' in rig:
+        return float(rig['mocap_v2_gaze_pitch_deg']), 'rig'
+    return 0.0, 'default'
+
+
+def apply_gaze(scene, rig, face, key_quat, K, image_size, reference_frame,
+               gaze_mode='video', source_camera=None, head_name='Head', eyes=None):
+    from gaze_transfer import source_track, camera_target, legacy_eye_rotation, paired_iris_axis
+    if face is None:
+        return {'mode': 'not_requested'}
+    from character_rig import eye_bones
+    eyes = eye_bones(rig) if eyes is None else eyes
+    if not eyes:
+        return {'mode': 'unavailable', 'reason': 'No unambiguous left/right eye bones'}
+    height,width=image_size
+    if gaze_mode=='video':
+        if reference_frame is None:raise ValueError('Video gaze needs a labelled lens-contact reference frame')
+        if source_camera is None:raise ValueError('Video gaze needs the original source camera track')
+        offsets,reliability,tracking=source_track(face,K,width,height,reference_frame-1)
+        pitch_trim, calibration_source = 0.0, 'labelled_source_video_frame'
+    else:
+        offsets=np.zeros((len(face['valid']),2));reliability=np.ones(len(offsets))
+        tracking={'calibration':'legacy always-camera reference, not video gaze'}
+        pitch_trim, calibration_source = gaze_pitch_calibration(rig)
+    previous = {}
+    rotations, aim_errors, targets = [], [], []
+    scene.frame_set(reference_frame if gaze_mode == 'video' else 1)
+    axes = iris_rest_axes(scene, rig, eyes)
+    forward = paired_iris_axis(axes)
+    target_camera = source_camera if gaze_mode == 'video' else scene.camera
+    from eye_geometry import build_profile, pupil_direction
+    across = eyes['L'].bone.head_local - eyes['R'].bone.head_local
+    front = across.cross(Vector((0,0,1))).normalized()
+    if front.length_squared < .5:
+        front = Vector((0,-1,0))
+    profile = build_profile(scene, rig, eyes, front) if gaze_mode == 'video' else {}
+    for t in range(len(face['valid'])):
+        scene.frame_set(t+1)
+        bpy.context.view_layer.update()
+        world_to_rig = rig.matrix_world.inverted_safe()
+        head = rig.pose.bones[head_name]
+        head_delta=head.matrix.to_quaternion() @ head.bone.matrix_local.to_quaternion().inverted()
+        eye_centre=sum((rig.matrix_world @ eye.head for eye in eyes.values()),Vector())*.5
+        target=camera_target(eye_centre,target_camera,
+                             offsets[t] + [0., np.radians(pitch_trim)])
+        targets.append(target.tolist())
+        direction=rig.matrix_world.to_3x3().inverted() @ (Vector(target.tolist()) - eye_centre)
+        for side in ['L','R']:
+            bone=eyes[side]
+            rest_axis, desired_axis = forward, direction
+            if profile:
+                lever, centre, radius = profile[side]
+                posed_centre = head.matrix @ head.bone.matrix_local.inverted_safe() @ centre
+                rest_axis = lever.normalized()
+                desired_axis = pupil_direction(bone.head, lever, posed_centre, radius,
+                    world_to_rig @ target_camera.matrix_world.translation,
+                    world_to_rig @ Vector(target))
+            desired,angle=legacy_eye_rotation(head_delta,bone.bone.matrix_local.to_quaternion(),desired_axis,rest_forward=rest_axis)
+            neutral=head_delta @ bone.bone.matrix_local.to_quaternion()
+            if neutral.dot(desired)<0:desired.negate()
+            desired=neutral.slerp(desired,float(reliability[t]))
+            # Use Blender's bone transform conversion, as in the legacy driver,
+            # so rest roll / inherited transforms are not replaced by screen axes.
+            matrix=desired.to_matrix().to_4x4();matrix.translation=bone.head
+            parent=bone.parent
+            q=bone.bone.convert_local_to_pose(matrix,bone.bone.matrix_local,invert=True,
+                **({'parent_matrix':parent.matrix,'parent_matrix_local':parent.bone.matrix_local} if parent else {})).to_quaternion().normalized()
+            key_quat(bone,q,t+1,previous)
+            rotations.append(angle)
+            bpy.context.view_layer.update()
+            achieved=bone.matrix.to_quaternion() @ bone.bone.matrix_local.to_quaternion().inverted() @ rest_axis
+            aim_errors.append(float(np.degrees(achieved.angle(desired_axis))))
+    return {'mode': gaze_mode,
+            'gaze_reference_camera': 'source_video_camera' if gaze_mode == 'video' else 'scene_camera',
+            'gaze_reference_camera_name': target_camera.name,
+            'eye_solver': 'rest iris and sclera geometry in source camera' if profile
+                          else 'shared binocular direction in source camera' if gaze_mode == 'video'
+                          else 'shared binocular direction in scene camera',
+            'paired_rest_axis': list(forward),
+            'gaze_pitch_trim_deg': pitch_trim,
+            'gaze_pitch_calibration_source': calibration_source,
+            'iris_rest_axes': {side: list(axis) for side, axis in axes.items()},
+            'eye_rotation_max_deg': max(rotations), 'eye_target_error_max_deg': max(aim_errors),
+            'source_gaze': tracking, 'target_world': targets,
+            'limitations': ['video gaze is estimated; eye rotation is limited to 20 degrees']}

@@ -91,7 +91,7 @@ def main(request_path):
             '--working-video',working_video(job),
             '--head-mode','face','--gaze-mode','video','--gaze-reference-frame',str(request['gaze_reference']),
             '--rig-name',request['rig'],'--framing',request['framing'],'--preserve-expressions']
-        run('5/5 艾莲重定向与连续性处理',command)
+        run(f"5/5 {request['rig']} 重定向与连续性处理",command)
         if not (root/'result.json').is_file():raise RuntimeError('未产生完整动作包')
         report('识别完成，等待导入',state='complete',result=str(root/'result.json'))
     except InterruptedError as exc:report(str(exc),state='cancelled')
