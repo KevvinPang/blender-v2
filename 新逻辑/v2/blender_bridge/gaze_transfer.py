@@ -1,7 +1,7 @@
 """Transfer observed gaze relative to the source lens to one shared target.
 
-The fixed reference frame is explicitly labelled by the user as lens contact.
-It calibrates the estimator bias once; sustained glances are never recentered.
+Calibrate from a labelled frame or sustained binocular evidence near the lens.
+Without contact evidence, retain the absolute eye measurement.
 """
 import numpy as np
 from mathutils import Vector,Quaternion
@@ -31,44 +31,104 @@ def calibrated_offsets(directions,lens_rays,valid,reference):
     return result,bias
 
 
-def source_track(face,K,width,height,reference):
-    T=len(face['valid']);valid=np.zeros(T,bool);directions=np.zeros((T,3));rays=np.zeros((T,3))
-    for t in np.flatnonzero(face['valid']):
-        landmarks=face['landmarks'][t];shapes=face['shapes'][t];eyes=[];centres=[]
-        # MediaPipe iris indices: 468-472 are image-left eye, 473-477
-        # image-right eye. Use the measured iris centre and eyelid frame;
-        # blendshape eyeLook values are a prior, not the actual gaze.
-        for suffix,iris_ids,inner,outer,up,down in [
-                ('Right',range(468,473),33,133,159,145),
-                ('Left',range(473,478),362,263,386,374)]:
-            iris=np.nanmean(landmarks[list(iris_ids),:2],axis=0)
-            uv=np.array([iris,landmarks[inner,:2],landmarks[outer,:2],landmarks[up,:2],landmarks[down,:2]])*[width,height]
-            span=np.linalg.norm(uv[2]-uv[1])
-            # Lens direction is measured from the binocular midpoint, including
-            # during a wink. Closed lids still give valid eye-corner positions.
-            if np.isfinite(span) and span>=10:
-                centres.append((uv[1]+uv[2])/2)
-            if not np.isfinite(uv).all() or span<10 or shapes.get('eyeBlink'+suffix,1)>.65:continue
-            fraction=np.dot(uv[0]-uv[1],uv[2]-uv[1])/max(span*span,1e-6)
-            vertical=np.dot(uv[0]-uv[3],uv[4]-uv[3])/max(np.linalg.norm(uv[4]-uv[3])**2,1e-6)
-            if not -.1<fraction<1.1 or not -.2<vertical<1.2:continue
-            # Relative to the labelled lens-contact frame, 0.5 is neutral.
-            # The gains are deliberately bounded for anime eye travel.
-            # Both eyelid spans run image-left to image-right. Image Y points down.
-            yaw=np.radians(32)*(fraction-.5)
-            pitch=-np.radians(26)*(vertical-.5)
-            eyes.append(np.asarray(face['rotations'][t] @ Vector(direction_from_angles([yaw,pitch]).tolist())))
-        if not eyes:continue
-        # A single shared gaze prevents separate noisy detections producing
-        # divergent left/right eyes. Obvious binocular disagreement is unknown.
-        if len(eyes)==2 and np.dot(eyes[0],eyes[1])<np.cos(np.radians(12)):continue
-        direction=np.mean(eyes,axis=0);direction/=np.linalg.norm(direction)
-        centre=np.mean(centres,axis=0)
-        # OpenGL camera coordinates: eyes to lens is +Z, with the off-axis
-        # source eye centre included. Principal-axis forward is not lens contact.
-        lens=np.array([-(centre[0]-K[t,0,2])/K[t,0,0],(centre[1]-K[t,1,2])/K[t,1,1],1.])
-        directions[t]=direction;rays[t]=lens/np.linalg.norm(lens);valid[t]=True
-    offsets,bias=calibrated_offsets(directions,rays,valid,reference)
+def source_track(face,K,width,height,reference=None):
+    T = len(face['valid'])
+    measurements = np.full((T, 2, 2), np.nan)
+    roll = np.zeros(T)
+    face_angle = np.full(T, np.nan)
+    head_turn = np.zeros(T)
+    head_error = np.zeros((T, 2))
+    landmarks = face.get('landmarks')
+    has_iris = landmarks is not None and landmarks.shape[1] >= 478
+    for t in np.flatnonzero(face['valid'] & has_iris):
+        pixels = face['landmarks'][t, :, :2] * [width, height]
+        shapes = face['shapes'][t]
+        across = pixels[[362, 263]].mean(0) - pixels[[33, 133]].mean(0)
+        if np.isfinite(across).all():
+            roll[t] = np.arctan2(-across[1], across[0])
+        # Compare the face normal to the original optical centre for confidence.
+        # Near frontal poses keep the existing eye-only motion transfer.
+        midpoint = pixels[[33, 133, 362, 263]].mean(0)
+        lens = np.array([(K[t, 0, 2] - midpoint[0]) / K[t, 0, 0],
+                         (midpoint[1] - K[t, 1, 2]) / K[t, 1, 1], 1.])
+        normal = np.asarray(face['rotations'][t] @ Vector((0, 0, 1)))
+        if np.isfinite(lens).all() and np.isfinite(normal).all():
+            head_turn[t] = np.arccos(np.clip(normal[2], -1, 1))
+            head_error[t] = angles(normal) - angles(lens)
+            face_angle[t] = np.arccos(np.clip(normal @ lens / np.linalg.norm(lens), -1, 1))
+        for side, (name, iris, inner, outer, upper, lower) in enumerate((
+                ('Right', 468, 33, 133, 159, 145),
+                ('Left', 473, 362, 263, 386, 374))):
+            if shapes.get('eyeBlink' + name, 1) > .65:
+                continue
+            centre = pixels[iris:iris + 5].mean(0)
+            horizontal = pixels[outer] - pixels[inner]
+            vertical = pixels[lower] - pixels[upper]
+            span = np.linalg.norm(horizontal)
+            opening = np.linalg.norm(vertical)
+            if span < 10 or opening < max(1., .08 * span):
+                continue
+            x = np.dot(centre - pixels[inner], horizontal) / span**2
+            y = np.dot(centre - pixels[upper], vertical) / opening**2
+            if -.1 < x < 1.1 and -.2 < y < 1.2:
+                measurements[t, side] = np.radians([32 * (x - .5), -26 * (y - .5)])
+
+    seen = np.isfinite(measurements).all(axis=2)
+    paired = seen.all(axis=1)
+    agreement = np.linalg.norm(measurements[:, 0] - measurements[:, 1], axis=1)
+    paired &= agreement < np.radians(12)
+    requested = reference
+    manual = (reference is not None and 0 <= reference < T and seen[reference].any()
+              and (not seen[reference].all() or paired[reference]))
+    if manual:
+        baseline = measurements[reference].copy()
+        calibration = 'manual'
+    else:
+        # Absolute gates keep a sustained side glance from becoming neutral
+        # merely because it was the most frequent direction in the take.
+        avg = measurements.mean(axis=1)
+        magnitude = np.linalg.norm(avg, axis=1)
+        candidate = (paired & (agreement < np.radians(5)) &
+                     (face_angle < np.radians(16)) & (magnitude < np.radians(2.5)) &
+                     (np.linalg.norm(measurements, axis=2).max(axis=1) < np.radians(4)))
+        windows = np.flatnonzero(candidate[:-2] & candidate[1:-1] & candidate[2:])
+        if len(windows):
+            samples = np.unique((windows[:, None] + np.arange(3)).ravel())
+            baseline = np.median(measurements[samples], axis=0)
+            reference = int(samples[np.argmin(np.linalg.norm(
+                measurements[samples] - baseline, axis=(1, 2)))])
+            calibration = 'auto_binocular'
+        else:
+            baseline = np.zeros((2, 2))
+            reference = None
+            calibration = 'absolute_iris' if seen.any() else 'unobserved'
+    # A wink at calibration can leave one eye without its own neutral point.
+    # Estimate the inter-eye difference only from simultaneous observations.
+    if manual and not seen[reference].all() and paired.any():
+        missing = int(np.flatnonzero(~seen[reference])[0])
+        baseline[missing] = baseline[1-missing] + np.median(
+            measurements[paired, missing] - measurements[paired, 1-missing], axis=0)
+    bias = np.nanmean(baseline, axis=0)
+    deltas = measurements - baseline
+    usable = np.isfinite(deltas).all(axis=2)
+    valid = usable.any(axis=1) & (~seen.all(axis=1) | paired)
+    local = np.nansum(deltas, axis=1) / np.maximum(usable.sum(axis=1), 1)[:, None]
+    # Rotate only the measured eye movement into the image axes. Rolling,
+    # translating or scaling the whole face cannot create gaze from zero.
+    c, s = np.cos(roll), np.sin(roll)
+    offsets = np.column_stack((c*local[:, 0] - s*local[:, 1],
+                               s*local[:, 0] + c*local[:, 1]))
+    if not manual:
+        # At a pronounced head turn the eye-in-socket angle alone cannot
+        # represent camera-space gaze. Blend the head contribution in smoothly.
+        weight = np.clip((np.minimum(np.nan_to_num(face_angle), head_turn) - np.radians(20)) / np.radians(25), 0, 1)
+        weight = weight**2 * (3 - 2*weight)
+        offsets += weight[:, None] * head_error
+    magnitude = np.linalg.norm(offsets, axis=1)
+    # Unknown includes blinks, monocular evidence and borderline angles.
+    contact = paired & valid & (magnitude < np.radians(2.5)) & (face_angle < np.radians(16))
+    away = paired & valid & (magnitude > np.radians(4))
+    states = np.where(contact, 'likely_contact', np.where(away, 'likely_away', 'unknown'))
     reliability=valid.astype(float)
     # Brief blinks keep the last measured direction, then fade to neutral.
     # This fallback is flagged and is never classified as observed eye contact.
@@ -78,11 +138,13 @@ def source_track(face,K,width,height,reference):
         else:
             gap+=1;offsets[t]=last if last is not None else np.zeros(2)
             reliability[t]=max(0.,1.-max(0,gap-6)/6) if last is not None else 0.
-    return offsets,reliability,{'observed_eye_frames':int(valid.sum()),'reference_frame':reference+1,
-        'calibration':'user-labelled lens contact; fixed single-frame bias',
+    return offsets,reliability,{'observed_eye_frames':int(valid.sum()),
+        'reference_frame': reference + 1 if reference is not None else None,
+        'requested_reference_frame': requested + 1 if requested is not None else None,
+        'calibration': calibration, 'contact_by_frame': states.tolist(),
         'calibration_bias_degrees':np.degrees(bias).tolist(),
-        'observed_offset_range_degrees':[np.degrees(offsets[valid].min(0)).tolist(),np.degrees(offsets[valid].max(0)).tolist()],
-        'estimator':'head rotation plus measured iris/eyelid geometry; angular gains approximate'}
+        'observed_offset_range_degrees':np.degrees([offsets[valid].min(0), offsets[valid].max(0)]).tolist() if valid.any() else [],
+        'estimator':'reference-relative iris position within each eye; face roll orients the offset; angular gains approximate'}
 
 
 def common_target(eye_centre,camera_position,camera_rotation,offset):
@@ -95,7 +157,7 @@ def common_target(eye_centre,camera_position,camera_rotation,offset):
 
 
 def camera_target(eye_centre,camera,offset):
-    """Aim from a camera object without substituting the presentation camera."""
+    """Build an eye target from the source video camera transform."""
     matrix=camera.matrix_world
     return common_target(eye_centre,matrix.translation,matrix.to_3x3(),offset)
 

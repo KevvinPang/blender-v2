@@ -10,6 +10,65 @@ def facial_anchors(rig):
     raise ValueError(f'{rig.name} 缺少可用于构图的一对眼部定位骨')
 
 
+def calibrate_cropped_roll(rotation, joints, observed_3d, observed_uv, camera_to_reference, size, frames):
+    """Refine the roll of a poorly constrained first-frame camera fit.
+
+    Compare shoulder directions in the same 3D camera frame, so perspective
+    and real camera motion do not turn into a correction to the actor's pose.
+    """
+    points = observed_uv[frames] / size
+    margin = np.minimum(points, 1 - points).min(axis=2)
+    anchors = [9, 10, 5, 6, 7, 8, 62, 41]
+    support = np.isfinite(margin[0, anchors]) & (margin[0, anchors] >= 0)
+    report = {'initial_visible_anchors': int(support.sum()), 'roll_adjustment_deg': 0., 'body_yaw_adjustment_deg': 0.}
+    if support.sum() >= 5:
+        return rotation, report
+
+    shoulders = margin[:, [5, 6]]
+    # One shoulder can just cross the image border in a close shot. Reduce
+    # its weight continuously and reject pairs wholly outside the image.
+    weight = np.clip(1 + shoulders.min(axis=1) / .20, 0, 1)
+    weight[shoulders.max(axis=1) < 0] = 0
+    source = (joints[frames, 16] - joints[frames, 17]) @ rotation.T
+    target = np.einsum('tij,tj->ti', camera_to_reference[frames, :3, :3],
+                       observed_3d[frames, 5] - observed_3d[frames, 6])
+    for span in (source, target):
+        weight[np.abs(span[:, 0]) <= .5 * np.linalg.norm(span, axis=1)] = 0
+    angle, count, residual = consistent_span_angle(source[:, :2], target[:, :2], weight)
+    c, s = np.cos(angle), np.sin(angle)
+    roll = np.array([[c,-s,0], [s,c,0], [0,0,1]])
+    source = source @ roll.T
+    # Compare shoulder depth in the reference camera *after* correcting roll.
+    # A stable difference is a heading bias. It belongs to the body pose,
+    # leaving camera motion, tracked head and independent hand targets intact.
+    yaw, yaw_count, _ = consistent_span_angle(source[:, [0,2]], target[:, [0,2]], weight)
+    report.update(roll_adjustment_deg=float(np.degrees(angle)),
+                  shoulder_samples=count, shoulder_residual_deg=float(np.degrees(residual)),
+                  body_yaw_adjustment_deg=float(np.degrees(-yaw)), yaw_samples=yaw_count)
+    return roll @ rotation, report
+
+
+def consistent_span_angle(source, target, weights):
+    delta = np.arctan2(source[:, 0]*target[:, 1] - source[:, 1]*target[:, 0],
+                       (source*target).sum(axis=1))
+    good = (weights > 0) & np.isfinite(delta) & (np.abs(delta) < np.radians(35))
+    count = int(good.sum())
+    if count < 5 or weights[good].sum() < 3:
+        return 0., count, 0.
+
+    def median(values):
+        order = np.argsort(values)
+        cumulative = np.cumsum(weights[good][order])
+        return values[order[np.searchsorted(cumulative, cumulative[-1] * .5)]]
+
+    residual = median(delta[good])
+    scatter = median(np.abs(delta[good] - residual))
+    excess = max(0., abs(residual) - max(scatter, np.radians(1.5)))
+    if abs(residual) < 2 * scatter:
+        excess = 0.
+    return np.sign(residual) * min(excess, np.radians(20)), count, residual
+
+
 def dense_anchors(face_path,body_uv,width,height,fps=30.):
     data=np.load(face_path);p=np.asarray(data['landmarks'],float)[:,:,:2]*[width,height]
     if len(p)!=len(body_uv):raise ValueError('Face/root observations have different frame counts')

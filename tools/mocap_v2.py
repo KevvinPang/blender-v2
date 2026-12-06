@@ -292,14 +292,19 @@ class V2Range(bpy.types.PropertyGroup):
     end_frame:IntProperty(name='结束帧',default=30,min=1)
 
 
+def video_changed(settings, context):
+    settings.manual_gaze_reference = False
+
+
 class V2Settings(bpy.types.PropertyGroup):
-    video:StringProperty(name='动捕视频',subtype='FILE_PATH')
+    video:StringProperty(name='动捕视频',subtype='FILE_PATH',update=video_changed)
     rig:PointerProperty(name='角色骨架',type=bpy.types.Object,poll=lambda s,o:character_target(s.id_data,o),update=rig_changed)
     show_mapping:BoolProperty(name='角色骨骼映射',default=False)
     map_role:EnumProperty(name='动捕部位',items=[(name,name,'') for name in BODY.values()],default='Head')
     map_bone:StringProperty(name='角色骨骼')
     camera_mode:EnumProperty(name='拍摄机位',items=[('STATIC','固定机位','摄像机固定，角色负责位移'),('DYNAMIC','移动机位','复现连续单镜头的摄像机运动')],default='STATIC')
     framing:EnumProperty(name='构图',items=[('face','按视频脸部比例','脸部大小与位置优先'),('portrait','近景','更紧凑的自拍构图')],default='face')
+    manual_gaze_reference:BoolProperty(name='手动指定看镜头帧',default=False,description='默认根据当前视频自动估计视线；可选择已知正视镜头的帧校准')
     gaze_reference:IntProperty(name='看镜头标定帧',default=1,min=1,description='填写视频中明确看拍摄镜头的帧，30 帧/秒')
     natural_body:BoolProperty(name='身体与未捕获手臂偶尔轻微左右摆',default=True)
     body_amount:FloatProperty(name='身体幅度（度）',default=.6,min=0,max=2)
@@ -340,7 +345,7 @@ class V2Generate(bpy.types.Operator):
             snapshot=directory/'snapshot.blend'
             bpy.ops.wm.save_as_mainfile(filepath=str(snapshot),copy=True)
             request={'video':str(video),'snapshot':str(snapshot),'rig':rig.name,
-                'camera_mode':s.camera_mode,'framing':s.framing,'gaze_reference':s.gaze_reference,
+                'camera_mode':s.camera_mode,'framing':s.framing,'gaze_reference':s.gaze_reference,'manual_gaze_reference':s.manual_gaze_reference,
                 'python':str(python),'blender':str(blender),'blender_python':str(blender_python)}
             path=directory/'request.json';path.write_text(json.dumps(request,ensure_ascii=False),encoding='utf8')
             with (directory/'launcher.log').open('w',encoding='utf8') as log:
@@ -519,7 +524,8 @@ class V2Panel(bpy.types.Panel):
                 col.prop(s,'map_role')
                 col.prop_search(s,'map_bone',s.rig.data,'bones')
                 col.operator('mocap_v2.map_bone')
-        for key in ('video','camera_mode','framing','gaze_reference'):col.prop(s,key)
+        for key in ('video','camera_mode','framing','manual_gaze_reference'):col.prop(s,key)
+        if s.manual_gaze_reference:col.prop(s,'gaze_reference')
         from sam_ellen_editing import draw_video_audio_options
         draw_video_audio_options(col,scene)
         col.operator('mocap_v2.generate',icon='TRACKING')

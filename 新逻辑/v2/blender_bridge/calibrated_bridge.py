@@ -570,6 +570,16 @@ def main():
     # Estimate source-to-camera orientation from independent SAM 3D joints.
     si=[1,2,16,17,18,19,20,21];oi=[9,10,5,6,7,8,62,41]
     Rsc=rigid_rotation(J[0,si],obs['keypoints_3d'][0,oi])
+    source_rt=raw['RT_vggt'] if 'RT_vggt' in raw.files else raw['RT']
+    c2w=np.linalg.inv(source_rt);relative=np.linalg.inv(c2w[0])[None]@c2w
+    from actor_observations import calibrate_cropped_roll
+    Rsc, roll_report = calibrate_cropped_roll(Rsc, J, obs['keypoints_3d'], obs['keypoints_2d'],
+                                              relative, np.array([width, height]), source_indices)
+    heading_deg = roll_report['body_yaw_adjustment_deg']
+    pose_axes = C
+    if heading_deg:
+        camera_yaw = aa(np.array([0., np.radians(heading_deg), 0.]))
+        pose_axes = C @ Rsc.T @ camera_yaw @ Rsc
     cv_rotation=Rsc@C.T@np.asarray(base_world.to_3x3()).T
     cd=bpy.data.cameras.new('V2 Video Intrinsics');cam=bpy.data.objects.new('V2 Video Camera',cd)
     s.collection.objects.link(cam)
@@ -605,8 +615,6 @@ def main():
     s.render.pixel_aspect_x=1;s.render.pixel_aspect_y=float(K[0,0,0]/K[0,1,1])
     fps=float(motion['mocap_framerate'])
     s.render.fps=round(fps);s.render.fps_base=s.render.fps/fps;s.frame_start=1;s.frame_end=T
-    source_rt=raw['RT_vggt'] if 'RT_vggt' in raw.files else raw['RT']
-    c2w=np.linalg.inv(source_rt);relative=np.linalg.inv(c2w[0])[None]@c2w
     hand_R=np.array([cv_rotation.T@r[:3,:3] for r in relative])
     hand_rig_R=np.einsum('ij,tjk->tik',np.asarray(base_world.to_3x3()).T,hand_R)
     parts=None
@@ -642,7 +650,7 @@ def main():
             B=restR[b.name];parent=b.parent
             inherited=(actualR[parent.name]@restR[parent.name].T@B) if parent else B
             if b.name in invmap:
-                j=invmap[b.name];D=C@G[t,j]@C.T@corrections[j]@B
+                j=invmap[b.name];D=pose_axes@G[t,j]@C.T@corrections[j]@B
                 if full and b.name.startswith(('Wrist_','Thumb','IndexFinger','MiddleFinger','RingFinger','LittleFinger')):
                     # An unobserved hand has no reliable global wrist/finger
                     # twist. Use the parent-relative rest pose as the fallback;
@@ -828,7 +836,7 @@ def main():
         s.camera=framing_camera
     if not full:
         report={'frames':T,'mode':'mapped_fk','mapped_bones':mapped,'anchor_names':anchors,
-                'orientation_max_deg':max(direction_errors)}
+                'camera_roll_calibration':roll_report,'orientation_max_deg':max(direction_errors)}
         report['face_animation'] = apply_gaze(s,rig,face,key_quat,K,(height,width),
             args.gaze_reference_frame,args.gaze_mode,source_camera=cam,head_name=mapped[15],eyes=eyes)
         s['mocap_v2_validation']=json.dumps(report)
@@ -935,7 +943,7 @@ def main():
         s.frame_set(t+1);bpy.context.view_layer.update()
         locations[t]=np.asarray(rig.matrix_world.translation)-origin
         heads[t]=[list(rig.matrix_world@rig.pose.bones[n].head-Vector(locations[t].tolist())) for n in MAP.values()]
-    report={'frames':T,'orientation_max_deg':max(direction_errors),'anchor_names':anchors,
+    report={'frames':T,'camera_roll_calibration':roll_report,'orientation_max_deg':max(direction_errors),'anchor_names':anchors,
        'framing':args.framing,'framing_depth_ratio':framing_depth_ratio,
        'head_mode':args.head_mode,'framing_calibration':str(Path(args.framing_calibration).resolve()) if args.framing_calibration else None,
        'composition_image_scale':image_scale,'composition_image_offset':image_offset.tolist(),

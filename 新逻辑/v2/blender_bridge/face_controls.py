@@ -194,10 +194,12 @@ def apply_gaze(scene, rig, face, key_quat, K, image_size, reference_frame,
         return {'mode': 'unavailable', 'reason': 'No unambiguous left/right eye bones'}
     height,width=image_size
     if gaze_mode=='video':
-        if reference_frame is None:raise ValueError('Video gaze needs a labelled lens-contact reference frame')
         if source_camera is None:raise ValueError('Video gaze needs the original source camera track')
-        offsets,reliability,tracking=source_track(face,K,width,height,reference_frame-1)
-        pitch_trim, calibration_source = 0.0, 'labelled_source_video_frame'
+        offsets,reliability,tracking=source_track(face,K,width,height,reference_frame-1 if reference_frame else None)
+        pitch_trim, calibration_source = 0.0, tracking['calibration']
+        reference_frame = tracking['reference_frame'] or 1
+        if not tracking['observed_eye_frames']:
+            return {'mode':'unavailable', 'reason':'No reliable iris observations', 'source_gaze':tracking}
     else:
         offsets=np.zeros((len(face['valid']),2));reliability=np.ones(len(offsets))
         tracking={'calibration':'legacy always-camera reference, not video gaze'}

@@ -71,6 +71,54 @@ offset,_,stats=source_track(face,K,1000,1000,0)
 assert stats['observed_eye_frames']==3
 np.testing.assert_allclose(np.degrees(offset[1]),[3.2,-2.6],atol=.02)
 np.testing.assert_allclose(offset[2],offset[1],atol=1e-5)
+# Rotate, scale and translate the entire face with the eye still in its socket.
+# The same transform applied during a real glance must preserve its magnitude.
+roll_angle = .32
+rotation = np.array([[np.cos(roll_angle), -np.sin(roll_angle)],
+                     [np.sin(roll_angle), np.cos(roll_angle)]])
+moved = marks.copy()
+for t, source in [(1, 0), (2, 1)]:
+    moved[t, :, :2] = (marks[source, :, :2] - .5) @ rotation.T * 1.35 + [.64, .36]
+moving_face = dict(face, landmarks=moved, rotations=[Quaternion(),
+    Quaternion((1, 0, 0), .21), Quaternion((0, 1, 0), -.25)])
+moving_K = K.copy()
+moving_K[1:, 1, 2] = 420
+motion, _, _ = source_track(moving_face, moving_K, 1000, 1000, 0)
+np.testing.assert_allclose(motion[1], [0, 0], atol=1e-6)
+np.testing.assert_allclose(motion[2], rotation.T @ offset[1], atol=1e-6)
+# A wink must not introduce an offset for eyes with different neutral poses.
+asymmetric = marks.copy()
+asymmetric[:, 473:478, 0] += .009
+asymmetric_face = dict(face, landmarks=asymmetric)
+for reference in (0, 2):
+    motion, _, _ = source_track(asymmetric_face, K, 1000, 1000, reference)
+    np.testing.assert_allclose(motion[1], motion[2], atol=1e-6)
+    np.testing.assert_allclose(motion[reference], [0, 0], atol=1e-6)
+# Automatic calibration needs binocular evidence across multiple frames.
+neutral = np.repeat(marks[0:1], 6, axis=0)
+auto_face = dict(valid=np.ones(6, bool), landmarks=neutral.copy(),
+                 rotations=[Quaternion()] * 6,
+                 shapes=[{'eyeBlinkRight': 0, 'eyeBlinkLeft': 0} for _ in range(6)])
+intrinsics = np.repeat(K[:1], 6, axis=0)
+for iris in (468, 473):
+    auto_face['landmarks'][3:5, iris:iris+5, 0] += .022
+auto_face['shapes'][5].update(eyeBlinkRight=1, eyeBlinkLeft=1)
+for requested in (None, 384, 5):
+    motion, _, report = source_track(auto_face, intrinsics, 1000, 1000, requested)
+    assert report['calibration'] == 'auto_binocular'
+    assert report['contact_by_frame'] == ['likely_contact']*3 + ['likely_away']*2 + ['unknown']
+    assert np.degrees(motion[3, 0]) > 6
+# Long uninterrupted side gaze cannot supply its own lens-contact baseline.
+side_face = dict(auto_face, landmarks=np.repeat(auto_face['landmarks'][3:4], 6, axis=0))
+motion, _, report = source_track(side_face, intrinsics, 1000, 1000)
+assert report['reference_frame'] is None and np.degrees(motion[0, 0]) > 6
+assert report['contact_by_frame'][0] == 'likely_away'
+turned = dict(auto_face, landmarks=neutral, rotations=[Quaternion((0,1,0), .7)]*6)
+assert source_track(turned, intrinsics, 1000, 1000)[2]['contact_by_frame'][0] == 'likely_away'
+for missing in (None, neutral[:, :468], np.full_like(neutral, np.nan)):
+    motion, reliability, report = source_track(dict(auto_face, landmarks=missing), intrinsics, 1000, 1000)
+    assert report['contact_by_frame'] == ['unknown'] * 6
+    assert not reliability.any() and not motion.any()
 axes={'L': Vector((.2,-1,.06)).normalized(), 'R': Vector((-.2,-1,.06)).normalized()}
 forward=paired_iris_axis(axes)
 assert abs(forward.x)<1e-6 and forward.z>0

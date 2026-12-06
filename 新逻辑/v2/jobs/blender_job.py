@@ -89,8 +89,10 @@ def main(request_path):
             '--hands',job/'hand_observations.npz','--face-observations',job/'face_observations.npz','--hamer-fingers',fingers,
             '--hand-parts',parts,'--hand-fit-python',request['python'],
             '--working-video',working_video(job),
-            '--head-mode','face','--gaze-mode','video','--gaze-reference-frame',str(request['gaze_reference']),
+            '--head-mode','face','--gaze-mode','video',
             '--rig-name',request['rig'],'--framing',request['framing'],'--preserve-expressions']
+        if request.get('manual_gaze_reference'):
+            command += ['--gaze-reference-frame', str(request['gaze_reference'])]
         run(f"5/5 {request['rig']} 重定向与连续性处理",command)
         if not (root/'result.json').is_file():raise RuntimeError('未产生完整动作包')
         report('识别完成，等待导入',state='complete',result=str(root/'result.json'))
