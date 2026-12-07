@@ -490,6 +490,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('motion');p.add_argument('output')
     p.add_argument('--camera-track',required=True,help='Raw VGGT npz')
     p.add_argument('--observations',required=True)
+    p.add_argument('--torso-observations',help='Independent shoulder observations on the SAM timeline')
     p.add_argument('--hands')
     p.add_argument('--rig-name',default='艾莲_arm')
     p.add_argument('--preserve-expressions',action='store_true',default=True)
@@ -857,9 +858,14 @@ def main():
             framing_camera.keyframe_insert(data_path='location',frame=frame)
             framing_camera.keyframe_insert(data_path='rotation_quaternion',frame=frame)
         s.camera=framing_camera
+    from torso_orientation import TorsoFit
+    torso_fit = TorsoFit.load(s,rig,mapped,obs,source_indices,args.torso_observations)
     if not full:
         report={'frames':T,'mode':'mapped_fk','mapped_bones':mapped,'anchor_names':anchors,
                 'camera_roll_calibration':roll_report,'orientation_max_deg':max(direction_errors)}
+        if torso_fit:
+            report['torso_orientation'] = torso_fit.align(s.camera, pin_head=True)
+            report['torso_orientation'].update(torso_fit.refine_yaw(s.camera,hand_tracks))
         report['face_animation'] = apply_gaze(s,rig,face,key_quat,K,(height,width),
             args.gaze_reference_frame,args.gaze_mode,source_camera=cam,head_name=mapped[15],eyes=eyes)
         s['mocap_v2_validation']=json.dumps(report)
@@ -911,6 +917,8 @@ def main():
     locations+=world_shifts
     # Fit the new take through its own shot, before any manual framing edits.
     view=ensure_presentation_camera(s)
+    if torso_fit:
+        stationary_denoising['torso_orientation'] = torso_fit.align(view.parent)
     stationary_denoising['final_root_fit']=refit_final_actor(s,rig,composition_uv,view.parent)
     stationary_denoising['placement_observations']=placement_report
     from actor_stability import stabilize_actor_projection
@@ -956,6 +964,8 @@ def main():
     # Smooth and clear the combined hand fit after all placement corrections.
     from temporal_denoise import stabilize_final_hands
     stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
+    if torso_fit:
+        stationary_denoising['torso_orientation'].update(torso_fit.refine_yaw(view.parent,hand_tracks))
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)
     from shoulder_frills import stabilize
     stabilize(rig)

@@ -67,6 +67,8 @@ def main(request_path):
             run('2/5 身体位置校验',[request['python'],V2/'validation/extract_observations.py',job,'--stride','3'])
             run('3/5 逐帧手部识别',[request['blender_python'],V2/'validation/extract_hand_observations.py',job,'--mode','image'])
             run('4/5 头部与视线识别',[request['blender_python'],V2/'validation/extract_face_observations.py',job])
+        torso=root/'torso_observations.npz'
+        run('4/5 双肩与胸口朝向识别',[request['blender_python'],V2/'validation/extract_torso_observations.py',job,torso])
         camera=list(job.glob('*_static_camera.npz' if request['camera_mode']=='STATIC' else '*_vggt_camera.npz'))
         motion=list(job.glob('*_seed0_origin.npz'))
         if len(camera)!=1 or len(motion)!=1:raise ValueError('缓存的摄像机模式或动作文件不唯一')
@@ -88,7 +90,7 @@ def main(request_path):
             '--camera-track',camera[0],'--observations',job/'sam_observations.npz',
             '--hands',job/'hand_observations.npz','--face-observations',job/'face_observations.npz','--hamer-fingers',fingers,
             '--hand-parts',parts,'--hand-fit-python',request['python'],
-            '--working-video',working_video(job),
+            '--working-video',working_video(job),'--torso-observations',torso,
             '--head-mode','face','--gaze-mode','video',
             '--rig-name',request['rig'],'--framing',request['framing'],'--preserve-expressions']
         if request.get('manual_gaze_reference'):

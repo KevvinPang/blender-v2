@@ -14,7 +14,7 @@
 2. 在 `新逻辑/source/FlowHMR-Windows` 放置 [Windows 项目](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows)，应用 `overlays/FlowHMR-Windows/`，将 [HaMeR 源码](https://github.com/geopavlakos/hamer/tree/3a01849f4148352e9260b69bf28b65d1671a4905) 放到其 `third_party/hamer_inference/`，使内部有 `hamer/` 包。在 `新逻辑/source/HaWoR` 放置 [HaWoR](https://github.com/ThunderVVV/HaWoR) 供调用 MANO 封装；将 [CoTracker](https://github.com/facebookresearch/co-tracker) 的 Python 包复制为 `新逻辑/source/cotracker/predictor.py` 所在的包目录。
 3. 按模型表准备权重。为 FlowHMR 的 `ckpts/yolox` 和 `ckpts/vggt-omega` 建立指向相应模型目录的目录联接，或把文件放到两处。创建 `新逻辑/outputs` 后运行 `python 新逻辑/v2/setup_ascii_model_paths.py`；确认 `C:/mocap_v2_models` 下的 SMPL-H 和 SAM 联接指向本次准备的模型。
 4. 身体推理使用仓库同级 `sam-3d-body-main/.venv/Scripts/python.exe`，本机为 Python 3.11、PyTorch 2.8.0+cu128、torchvision 0.23.0。按 FlowHMR 和 SAM 的推理依赖安装，并准备 supervision、torchdiffeq、imageio-ffmpeg 等包。手部环境默认在用户下载目录 `WiLoR-main/.venv/Scripts/python.exe`，本机为 Python 3.11、PyTorch 2.11.0+cu128、torchvision 0.26.0、ultralytics 8.1.34、smplx 0.1.28，另需 HaMeR 和 CoTracker 的推理依赖。安装 FFmpeg 和 ffprobe 并加入 PATH。
-5. 当前手脸提取脚本从仓库内 `vtuber_tools/apps/Blender52/blender-5.2.2-windows-x64/portable/extensions` 读取 MediaPipe 模型及 `.local/lib/python*/site-packages` 中的 mediapipe、OpenCV、NumPy。使用已有便携版时可将该目录联接到实际扩展目录。
+5. 手部、人脸和双肩提取脚本从仓库内 `vtuber_tools/apps/Blender52/blender-5.2.2-windows-x64/portable/extensions` 读取 MediaPipe 模型及 `.local/lib/python*/site-packages` 中的 mediapipe、OpenCV、NumPy。使用已有便携版时可将该目录联接到实际扩展目录。
 6. 执行 `python install_panel.py "你的 Blender scripts/addons 目录"`，重新启动 Blender，在偏好设置启用「动捕」。选择艾莲骨架和视频后点击「生成 V2 动捕」。插件入口引用本仓库的源文件，迁移后需更新入口。项目在 `C:/mocap_v2_outputs/ui/` 下创建每次任务的日志和结果。
 
 ## FlowHMR 2 MMR 动作微调

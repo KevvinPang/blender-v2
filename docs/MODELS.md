@@ -16,7 +16,8 @@
 | 手部出入镜 · 局部追踪 | `models/cotracker3_offline.pth`，检测到满足条件的边缘轨迹时加载离线模型 | [CoTracker3 离线权重](https://huggingface.co/facebook/cotracker3/resolve/main/scaled_offline.pth) |
 | 两种机位 · 手部关键点 | `hand_landmarker.task` | [Google MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker#models) |
 | 两种机位 · 头部与眼神 | `face_landmarker.task` | [Google MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker#models) |
+| 两种机位 · 双肩与胸口朝向复核 | `pose_landmarker_full.task`（Full 版） | [Google MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker#models) |
 
-两个 MediaPipe 文件位于 README 第 5 步的 Blender 扩展目录下，具体位置是 `user_default/media_to_pose/assets/models/`。固定机位跳过 VGGT。声音口型由音频包络和频谱驱动。FlowHMR 2 MMR 操作 Blender 骨架，这两个功能均无需额外神经网络权重。
+MediaPipe 文件位于 README 第 5 步的 Blender 扩展目录下，具体位置是 `user_default/media_to_pose/assets/models/`。缺少 Pose 模型时，流程沿用原有躯干动作。固定机位跳过 VGGT。声音口型由音频包络和频谱驱动。FlowHMR 2 MMR 操作 Blender 骨架，这两个功能均无需额外神经网络权重。
 
 早期准备过 GeoCalib 和 WiLoR 的整手重建权重。当前面板用默认内参或 VGGT 估计相机，用 HaMeR 重建指形。HaWoR 项目在这条路径中提供 MANO 封装，完整的 HaWoR、DROID-SLAM、Metric3D 和 infiller 权重均未被本任务入口加载。
