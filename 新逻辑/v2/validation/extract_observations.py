@@ -25,9 +25,16 @@ def main():
     if len(boxes)<2:raise ValueError('At least two video frames are required')
     ids=sorted(set(range(0,len(boxes),max(1,a.stride)))|{len(boxes)-1})
     uv=[]; xyz=[]; ts=[]
+    # Random seeking on variable-rate MP4s may return a different frame
+    # or hit EOF early. Advance in decode order, including skipped frames.
+    next_frame = 0
     for i in ids:
-        cap.set(cv2.CAP_PROP_POS_FRAMES,i); ok,im=cap.read()
-        if not ok: raise RuntimeError(f'Cannot read frame {i}')
+        while next_frame <= i:
+            if not cap.grab():
+                raise RuntimeError(f'Cannot decode frame {next_frame+1} of {len(boxes)}')
+            next_frame += 1
+        ok, im = cap.retrieve()
+        if not ok: raise RuntimeError(f'Cannot retrieve frame {i+1} of {len(boxes)}')
         with torch.no_grad():
             _,out=extractor.extract_frame(cv2.cvtColor(im,cv2.COLOR_BGR2RGB),bboxes=boxes[i:i+1],
                   cam_int=torch.from_numpy(camera['K'][i:i+1]).float())

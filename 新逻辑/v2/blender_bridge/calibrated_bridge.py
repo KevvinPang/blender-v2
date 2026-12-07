@@ -39,6 +39,30 @@ def rigid_rotation(src,dst):
     u,_,vt=np.linalg.svd((src-src.mean(0)).T@(dst-dst.mean(0)))
     return vt.T@np.diag([1.,1.,np.linalg.det(vt.T@u.T)])@u.T
 
+def check_bone_orientations(observed, desired, names, frame):
+    """Compare only the rotational part of each basis, in rig space."""
+    bases = np.asarray([observed, desired], dtype=np.float64)
+    finite = np.isfinite(bases).all(axis=(0, 2, 3))
+    if not finite.all():
+        raise ValueError(f'Non-finite orientation at frame {frame}, bone {names[np.flatnonzero(~finite)[0]]}')
+    u, scales, vt = np.linalg.svd(bases)
+    rotations = u @ vt
+    valid = ((scales[..., -1] > 1e-8) & (np.linalg.det(rotations) > 0)).all(axis=0)
+    if not valid.all():
+        raise ValueError(f'Singular or reflected orientation at frame {frame}, bone {names[np.flatnonzero(~valid)[0]]}')
+
+    relative = rotations[0].swapaxes(-2, -1) @ rotations[1]
+    # These are 2|sin(theta)| and 2cos(theta). atan2 stays accurate near zero.
+    sine = np.linalg.norm(relative - relative.swapaxes(-2, -1), axis=(-2, -1)) / np.sqrt(2)
+    cosine = np.trace(relative, axis1=-2, axis2=-1) - 1
+    angles = np.degrees(np.arctan2(sine, cosine))
+    worst = np.argmax(angles)
+    if angles[worst] > .25:
+        raise RuntimeError(f'Retarget orientation check failed at frame {frame}, bone {names[worst]}: '
+                           f'{angles[worst]:.3f} degrees')
+    return float(angles[worst])
+
+
 def fit_translation(points,uv,K,weights):
     q=(uv-K[:2,2])/np.array([K[0,0],K[1,1]]);A=[];b=[]
     for (x,y,z),(u,v),w in zip(points,q,weights):
@@ -713,13 +737,12 @@ def main():
                 key_quat(b,Quaternion((1,0,0,0)),t+1,prev);actualR[b.name]=inherited
             else:actualR[b.name]=inherited@np.asarray(b.matrix_basis.to_3x3())
         bpy.context.view_layer.update()
-        for name,D in desired.items():
-            observed=np.asarray(rig.pose.bones[name].matrix.to_3x3().normalized())
-            direction_errors.append(float(np.degrees(np.arccos(np.clip((np.trace(observed.T@D)-1)/2,-1,1)))))
+        names=list(desired)
+        observed=[np.asarray(rig.pose.bones[name].matrix.to_3x3()) for name in names]
+        direction_errors.append(check_bone_orientations(observed, list(desired.values()), names, t+1))
         points.append([list(base_world@rig.pose.bones[n].head) for n in anchors])
         heads.append([list(base_world@rig.pose.bones[n].head) for n in mapped.values()])
         chests.append(list(base_world@rig.pose.bones[chest].head))
-    if max(direction_errors)>.25:raise RuntimeError(f'Retarget orientation check failed: {max(direction_errors):.3f} degrees')
     points=np.asarray(points);origin=np.asarray(base_world.translation)
     trans0=fit_translation((points[0]-origin)@cv_rotation.T,composition_uv[0,anchor_obs],K[0],weights)
     framing_depth_ratio=1.

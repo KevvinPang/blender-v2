@@ -34,6 +34,62 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def video_rotation(video):
+    import subprocess
+    stream = json.loads(subprocess.check_output([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream_tags=rotate:stream_side_data=rotation', '-of', 'json',
+        str(video),
+    ]))['streams'][0]
+    for side in stream.get('side_data_list', []):
+        if 'rotation' in side:
+            return float(side['rotation']) % 360
+    return float(stream.get('tags', {}).get('rotate', 0)) % 360
+
+
+def prepare_working_video(video, job):
+    """Feed all models the same display-oriented pixels in original frame order."""
+    import subprocess
+    rotation = video_rotation(video)
+    working = job / ('source_upright.mp4' if rotation else 'source_frames' + video.suffix.lower())
+    marker = job / 'source_orientation.json'
+    cached = (job / f'{video.stem}_bbox.npz').exists()
+    source = video.stat()
+    identity = dict(source=str(video), size=source.st_size, mtime_ns=source.st_mtime_ns,
+                    rotation=rotation, working_video=working.name)
+    if cached:
+        if rotation:
+            matches = marker.is_file() and json.loads(marker.read_text(encoding='utf8')) == identity
+        else:
+            matches = (not marker.exists() and working.is_file()
+                       and working.stat().st_mtime_ns == source.st_mtime_ns and working.stat().st_size == source.st_size)
+        if not matches or not working.is_file():
+            raise ValueError('Cached observations use different source frames or orientation. Select a fresh output directory.')
+        return working
+    temporary = working.with_name(working.stem + '.partial' + working.suffix)
+    try:
+        if rotation:
+            # FFmpeg applies the display matrix while decoding. Passthrough
+            # timestamps prevent extra/dropped frames in variable-rate footage.
+            subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(video),
+                            '-map', '0:v:0', '-an', '-sn', '-dn', '-map_metadata', '-1',
+                            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '15',
+                            '-fps_mode', 'passthrough', '-enc_time_base', 'demux',
+                            str(temporary)], check=True)
+            if video_rotation(temporary):
+                raise ValueError('Working video still carries a display rotation')
+        else:
+            shutil.copy2(video, temporary)
+        os.replace(temporary, working)
+        if rotation:
+            marker.write_text(json.dumps(identity), encoding='utf8')
+        else:
+            marker.unlink(missing_ok=True)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return working
+
+
 def main() -> int:
     args = parse_args()
     configure_imports()
@@ -77,15 +133,7 @@ def main() -> int:
     source_fps = VideoProcessor.get_video_meta(str(video)).fps
     if not 0 < source_fps:
         raise ValueError(f"Cannot determine video frame rate: {video}")
-    working = job / ("source_frames" + video.suffix.lower())
-    if (job / f"{video.stem}_bbox.npz").exists():
-        if (not working.is_file() or working.stat().st_mtime_ns != video.stat().st_mtime_ns
-                or working.stat().st_size != video.stat().st_size):
-            raise ValueError("Cached observations belong to a different source. Select a fresh output directory.")
-    else:
-        temporary = working.with_suffix(".partial")
-        shutil.copy2(video, temporary)
-        os.replace(temporary, working)
+    working = prepare_working_video(video, job)
     print(f"[v2] processing original video frames at {source_fps:.6f} fps", flush=True)
 
     print(f"[v2] video={video}")
