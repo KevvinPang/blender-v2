@@ -67,6 +67,8 @@ def export_hands(scene, rig, tracks, *, body, face, accepted_hands, accepted_tra
         report['body_relative_frames'] = fit_relative_hand(
             scene, rig, tracks, face, hands_path, fit_python, body['keypoints_2d'], body['keypoints_3d'])
     repairs = finish_hands(scene, rig, tracks, None if reuse else body)
+    from forearm_twist import redistribute
+    report['forearm_roll_frames'] = redistribute(scene, rig, tracks)
     return report, repairs
 
 
@@ -79,3 +81,5 @@ def refit_camera_hands(scene, rig, tracks, fingers_path):
     fit_fingers_and_edges(scene, rig, tracks, fingers_path)
     finish_hands(scene, rig, tracks)
     fit_box_depth(scene, rig, tracks)
+    from forearm_twist import redistribute
+    redistribute(scene, rig, tracks)
