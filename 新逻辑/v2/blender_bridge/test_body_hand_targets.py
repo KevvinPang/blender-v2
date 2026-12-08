@@ -4,10 +4,36 @@ import unittest
 
 import numpy as np
 from body_hand_targets import map_hand
-from relative_hand_fit import expanded_segments, torso_depth_reference
+from relative_hand_fit import expanded_segments, preserve_arm_depth, torso_depth_reference
 
 
 class BodyRelativeTargets(unittest.TestCase):
+    def test_arm_fit_preserves_supported_front_and_back_gestures(self):
+        for sign in (-1, 1):
+            chain = np.array([[0., 0., 1.], [.10, 0., 1.], [.15, .18, 1.+sign*.07],
+                              [.14, .08, 1.+sign*.22]])
+            segments = np.diff(chain, axis=0)
+            turns = np.tile(np.eye(3), (4, 1, 1))
+            turns[1:3] = np.diag([1., -1., -1.])
+            def pose(rotations):
+                return chain[0] + np.cumsum(np.einsum('kij,kj->ki', rotations[:3], segments), axis=0)
+            fitted = pose(turns)
+            original = turns.copy()
+            # A conflicting source must not pick a different depth branch.
+            preserve_arm_depth(chain, turns, fitted)
+            np.testing.assert_array_equal(turns, original)
+            preserve_arm_depth(chain, turns, chain[1:])
+            restored = pose(turns)
+            self.assertGreater(sign * (restored[-1, 2] - restored[0, 2]), .04)
+            np.testing.assert_allclose(restored[-1, :2] / restored[-1, 2],
+                                       fitted[-1, :2] / fitted[-1, 2], atol=1e-8)
+            np.testing.assert_allclose(np.linalg.norm(np.diff(restored, axis=0), axis=1),
+                                       np.linalg.norm(segments[1:], axis=1))
+            np.testing.assert_array_equal(turns[[0, 3]], original[[0, 3]])
+            unchanged = np.tile(np.eye(3), (4, 1, 1))
+            preserve_arm_depth(chain, unchanged, chain[1:])
+            np.testing.assert_array_equal(unchanged, np.tile(np.eye(3), (4, 1, 1)))
+
     def test_depth_guard_requires_overlapping_visible_palm_and_front_depth(self):
         body = np.tile([[450, 320], [250, 320], [415, 600], [285, 600]], (7, 1, 1))
         rig = np.tile([[0.1, 0, 1], [-0.1, 0, 1], [0, .25, 1], [0, .25, 1]], (7, 1, 1))

@@ -57,8 +57,99 @@ def expanded_segments(qualified, padding, minimum_length):
     return np.flatnonzero(np.diff(np.r_[False, expanded, False])).reshape(-1, 2)
 
 
+def preserve_arm_depth(chain, rotations, source):
+    """Keep an observed wrist on its corroborated side of the shoulder after the image fit."""
+    clavicle, arm, elbow, wrist = chain[:4]
+    upper, lower = np.linalg.norm(np.diff(chain[1:4], axis=0), axis=1)
+    source_lengths = np.linalg.norm(np.diff(source, axis=0), axis=1)
+    if min(upper, lower, *source_lengths) < 1e-6:
+        return
+    reach = upper + lower
+    source_delta = (source[2, 2] - source[0, 2]) * reach / source_lengths.sum()
+    reference = wrist[2] - arm[2]
+    sign = np.sign(reference)
+    # Both the source skeleton and the pre-fit rig must resolve the depth ambiguity.
+    lead = min(sign * source_delta, abs(reference))
+    if lead < 0.10 * reach:
+        return
+    shoulder = clavicle + rotations[0] @ (arm - clavicle)
+    mid = shoulder + rotations[1] @ (elbow - arm)
+    goal = mid + rotations[2] @ (wrist - elbow)
+    fitted_depth = sign * (goal[2] - shoulder[2])
+    if fitted_depth >= abs(source_delta) - 0.10 * reach or goal[2] < 1e-5:
+        return
+    # Preserve the fitted wrist pixel. Intersect its camera ray with the
+    # reachable arm sphere before choosing a depth, keeping both bone lengths.
+    ray = goal / np.linalg.norm(goal)
+    along = ray @ shoulder
+    lateral = np.linalg.norm(shoulder - along * ray)
+    if lateral >= reach:
+        return
+    extent = np.sqrt(reach**2 - lateral**2)
+    # Recover the source bend on this rig. Of the two ray intersections,
+    # choose the one on the observed side of the shoulder.
+    source_segments = np.diff(source, axis=0) / source_lengths[:, None]
+    cos_bend = np.clip(source_segments[0] @ source_segments[1], -1., 1.)
+    bend_reach_sq = upper**2 + lower**2 + 2 * upper * lower * cos_bend
+    bend_z = (along + sign * np.sqrt(max(0., bend_reach_sq - lateral**2))) * ray[2]
+    desired = (source_delta + bend_z - shoulder[2]) * 0.5
+    depth = shoulder[2] + sign * max(lead, sign * desired)
+    target = ray * np.clip(depth / ray[2], max(1e-5, along - extent), along + extent)
+    vector = target - shoulder
+    distance = np.linalg.norm(vector)
+    if distance < 1e-8:
+        return
+    direction = vector / distance
+    distance = np.clip(distance, abs(upper - lower) + 1e-7, reach - 1e-7)
+    target = shoulder + distance * direction
+    along = (upper**2 - lower**2 + distance**2) / (2 * distance)
+    radius = np.sqrt(max(0., upper**2 - along**2))
+    # Recover the existing bend plane progressively as depth correction grows.
+    weight = np.clip((sign * (depth - shoulder[2]) - fitted_depth) / lead, 0., 1.)
+    # Map the measured upper-arm direction into the target's camera axes.
+    # It identifies the downward bend for a raised wrist when the elbow is
+    # cropped and the image fit has selected the upward/backward bend.
+    source_upper = (source[1] - source[0]) * (upper / source_lengths[0])
+    hint = (1 - weight) * (mid - shoulder) + weight * source_upper
+    pole = hint - direction * (direction @ hint)
+    if np.linalg.norm(pole) < 1e-7:
+        return
+    middle = shoulder + along * direction + radius * pole / np.linalg.norm(pole)
+    for joint, before, after in ((1, mid - shoulder, middle - shoulder),
+                                 (2, goal - mid, target - middle)):
+        axis = np.cross(before, after)
+        length = np.linalg.norm(axis)
+        if length > 1e-10:
+            turn = Rotation.from_rotvec(axis * (np.arctan2(length, before @ after) / length))
+            rotations[joint] = turn.as_matrix() @ rotations[joint]
+        elif before @ after < 0:
+            # An exactly opposite segment needs a half-turn around its bend-plane normal.
+            normal = np.cross(direction, pole)
+            rotations[joint] = Rotation.from_rotvec(np.pi * normal / np.linalg.norm(normal)).as_matrix() @ rotations[joint]
+
+
+def preserve_palm_direction(points, rotation, observed):
+    """Limit image-fit wrist rotation when it worsens the measured 3-D palm axes."""
+    ids = [0, 5, 9, 17]
+    if not np.isfinite(observed[ids]).all():
+        return rotation
+    def axes(hand):
+        vectors = np.array([hand[9] - hand[0], hand[5] - hand[17]])
+        return vectors / np.maximum(1e-9, np.linalg.norm(vectors, axis=1, keepdims=True))
+    original, measured = axes(points), axes(observed)
+    def error(directions):
+        return np.mean(np.arccos(np.clip(np.sum(directions * measured, axis=1), -1., 1.)))
+    before = error(original)
+    after = error(original @ rotation.T)
+    if after <= max(before, np.radians(15)) or before > np.radians(35):
+        return rotation
+    fraction = np.clip((np.radians(15) - before) / max(after - before, 1e-8), 0., 1.)
+    return Rotation.from_rotvec(Rotation.from_matrix(rotation).as_rotvec() * fraction).as_matrix()
+
+
 def solve(
-    p, K, face_points, landmarks, raw, face_valid, size, fps, body_uv, body_points
+    p, K, face_points, landmarks, raw, face_valid, size, fps, body_uv, body_points,
+    source_arm=None, source_wrist_uv=None, hand_world=None,
 ):
     factor = 1280.0 / size[1]
     size = size * factor
@@ -110,6 +201,12 @@ def solve(
         rate,
     )
     qual = valid & ((raw >= 0) & (raw <= size)).all(2).any(1)
+    depth_supported = np.zeros(len(p), dtype=bool)
+    if source_arm is not None and source_wrist_uv is not None:
+        # The body and detailed hand detectors must identify the same wrist.
+        span = np.linalg.norm(body_uv[:, 0] - body_uv[:, 1], axis=1) * factor
+        error = np.linalg.norm(raw[:, 0] - source_wrist_uv * factor, axis=1)
+        depth_supported = qual & np.isfinite(source_arm).all(axis=(1, 2)) & (error < 0.25 * span)
     torso_depth = torso_depth_reference(raw, size, body_uv * factor, body_points, p[:, 3:])
     turn = np.tile(np.eye(3), (len(p), 4, 1, 1))
     active = np.zeros(len(p), bool)
@@ -221,6 +318,10 @@ def solve(
                 between(w - e, goal - el),
                 Rotation.from_rotvec(x[6:]).as_matrix(),
             ]
+            if depth_supported[t]:
+                preserve_arm_depth(p[t], turn[t], source_arm[t])
+            if qual[t] and hand_world is not None:
+                turn[t, 3] = preserve_palm_direction(p[t, 3:], turn[t, 3], hand_world[t])
             active[t] = True
 
     return active, turn

@@ -931,39 +931,12 @@ def main():
                                   args.gaze_reference_frame,args.gaze_mode,source_camera=cam))
     s['mocap_v2_camera_track']=str(Path(args.camera_track).resolve())
     if background_path:s['mocap_v2_background_motion']=background_path
-    from hand_refinement import apply as refine_hands, evaluate as evaluate_hands, save_tracks
-    from hand_preservation import observations_match,restore
-    reuse_hands = accepted_hands is not None and observations_match(accepted_tracks,hand_tracks)
-    if reuse_hands:
-        # Same observed take: retain accepted hand articulation/size during a
-        # camera/body update. Different video or changed detections refit fresh.
-        for side,track in hand_tracks.items():
-            for key in ('arm_flex_reference','arm_pole_reference','hand_depth_reference','hand_span_reference'):
-                if key in accepted_tracks[side]:track[key]=accepted_tracks[side][key].copy()
-        hand_fit=restore(s,rig,accepted_hands,hand_tracks)
-    else:
-        hand_fit=refine_hands(s,rig,hand_tracks,body=obs,face=face)
-    if args.hamer_fingers:
-        from hamer_pose import apply_hamer_pose
-        with np.load(args.hamer_fingers) as fingers:
-            hand_fit['hamer_frames']=apply_hamer_pose(s,rig,fingers['points'],fingers['valid'],hand_tracks)
-            if 'boxes_uv' in fingers:
-                from part_projection import attach_boxes
-                attach_boxes(hand_tracks, fingers, image_scale, image_offset / [width,height])
-    from part_projection import align_parts
-    align_parts(s,rig,hand_tracks)
-    if args.hands:
-        from hand_motion_finish import add_image_context
-        add_image_context(hand_tracks,Path(args.hands).parent)
-    from part_projection import fit_box_depth
-    hand_fit['box_depth_frames'] = fit_box_depth(s,rig,hand_tracks)
-    if args.hand_fit_python and not reuse_hands:
-        from relative_hand import apply as fit_relative_hand
-        hand_fit['body_relative_frames'] = fit_relative_hand(
-            s,rig,hand_tracks,face,args.hands,args.hand_fit_python,obs['keypoints_2d'])
-    # Smooth and clear the combined hand fit after all placement corrections.
-    from temporal_denoise import stabilize_final_hands
-    stationary_denoising['arm_clearance_repairs'] = stabilize_final_hands(s,rig,hand_tracks)
+    from hand_refinement import evaluate as evaluate_hands, save_tracks
+    from hand_pipeline import export_hands
+    hand_fit, stationary_denoising['arm_clearance_repairs'] = export_hands(
+        s, rig, hand_tracks, body=obs, face=face, accepted_hands=accepted_hands,
+        accepted_tracks=accepted_tracks, hands_path=args.hands, fingers_path=args.hamer_fingers,
+        fit_python=args.hand_fit_python, box_transform=(image_scale, image_offset / [width,height]))
     if torso_fit:
         stationary_denoising['torso_orientation'].update(torso_fit.refine_yaw(view.parent,hand_tracks))
     final_hand_metrics=evaluate_hands(s,rig,hand_tracks)

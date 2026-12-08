@@ -10,16 +10,16 @@ from hand_refinement import STEMS, intrinsics
 from mathutils import Matrix
 
 
-def apply(scene, rig, tracks, face, hands_path, python, body_uv=None):
+def apply(scene, rig, tracks, face, hands_path, python, body_uv=None, body_xyz=None):
     return {
         side: fit_side(
-            scene, rig, tracks.get(side), side, face, hands_path, python, body_uv
+            scene, rig, tracks.get(side), side, face, hands_path, python, body_uv, body_xyz
         )
         for side in ("L", "R")
     }
 
 
-def fit_side(scene, rig, track, side, face, hands_path, python, body_uv):
+def fit_side(scene, rig, track, side, face, hands_path, python, body_uv, body_xyz=None):
     if not python or not hands_path or track is None or not np.any(track["observed"]):
         return 0
     bones = rig.pose.bones
@@ -107,6 +107,10 @@ def fit_side(scene, rig, track, side, face, hands_path, python, body_uv):
             inputs, result = (
                 Path(temp) / name for name in ("inputs.npz", "result.npz")
             )
+            arm_evidence = {}
+            if body_xyz is not None and body_uv is not None:
+                ids = [5, 7, 62] if side == "L" else [6, 8, 41]
+                arm_evidence = dict(source_arm=body_xyz[:, ids], source_wrist_uv=body_uv[:, ids[-1], :2])
             np.savez(
                 inputs,
                 p=positions,
@@ -121,6 +125,8 @@ def fit_side(scene, rig, track, side, face, hands_path, python, body_uv):
                 body_points=body_points,
                 size=[scene.render.resolution_x, scene.render.resolution_y],
                 fps=scene.render.fps / scene.render.fps_base,
+                **({"hand_world": track["world"]} if "world" in track else {}),
+                **arm_evidence,
             )
             subprocess.run(
                 [

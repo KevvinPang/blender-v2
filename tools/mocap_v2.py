@@ -416,7 +416,8 @@ class V2RefitHands(bpy.types.Operator):
             validate(scene,rig)
             path=Path(rig.get('mocap_v2_hand_tracks',''))
             if not path.is_file():raise ValueError('此工程没有新版手部观测，请先生成新版动捕')
-            from hand_refinement import load_tracks,apply
+            from hand_refinement import load_tracks
+            from hand_pipeline import refit_camera_hands
             tracks=load_tracks(path)
             old=rig.animation_data.action
             props={k:rig.get(k) for k in ('mocap_v2_base_action','mocap_v2_assisted_action')}
@@ -424,18 +425,8 @@ class V2RefitHands(bpy.types.Operator):
             rig.animation_data.action=base
             for key in props:
                 if key in rig:del rig[key]
-            apply(scene,rig,tracks)
             fingers=Path(bpy.path.abspath(rig.get('mocap_v2_hamer_fingers',str(path.parent/'hamer_fingers.npz'))))
-            if fingers.is_file():
-                from hamer_pose import apply_hamer_pose
-                with np.load(fingers) as data:
-                    apply_hamer_pose(scene,rig,data['points'],data['valid'],tracks)
-            from part_projection import align_parts
-            align_parts(scene,rig,tracks)
-            from temporal_denoise import stabilize_final_hands
-            stabilize_final_hands(scene,rig,tracks)
-            from part_projection import fit_box_depth
-            fit_box_depth(scene,rig,tracks)
+            refit_camera_hands(scene,rig,tracks,fingers if fingers.is_file() else None)
             assist(scene,rig)
             old.use_fake_user=True
             from sam_ellen_phone_ranges import apply as apply_phone

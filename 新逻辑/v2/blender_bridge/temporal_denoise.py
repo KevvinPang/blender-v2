@@ -71,13 +71,12 @@ def angular_jitter(q):
     return float(np.degrees(np.sqrt(np.mean(np.sum(((a+b)/2)**2,axis=1)))))
 
 
-def stabilize_final_hands(scene,rig,tracks):
-    """Filter the final FK curves once all image fitting and MANO edits are present."""
+def smooth_hand_curves(scene,rig,tracks):
+    """Filter the fitted FK curves before the wrist and arm trajectory passes."""
     from mathutils import Quaternion
     from calibrated_bridge import key_quat
     from hand_refinement import STEMS
     fps=scene.render.fps/scene.render.fps_base
-    frame=scene.frame_current
     previous={}
     for side,track in tracks.items():
         if not np.any(track['valid']):continue
@@ -108,12 +107,12 @@ def stabilize_final_hands(scene,rig,tracks):
                 maintain=.68*movement[t]**2/(movement[t]**2+.045**2)
                 local=Quaternion(filtered[t]).slerp(Quaternion(q[t]),maintain)
                 key_quat(bone,local,t+1,previous)
-    from hand_motion_finish import finish_hand_motion
-    finish_hand_motion(scene, rig, tracks)
-    from arm_clearance import enforce
-    checked = enforce(scene, rig, tracks)
-    scene.frame_set(frame)
-    return checked
+
+
+def stabilize_final_hands(scene,rig,tracks,body=None):
+    # Compatibility for installed operators and external Blender scripts.
+    from hand_pipeline import finish_hands
+    return finish_hands(scene,rig,tracks,body)
 
 
 def apply_to_scene(scene,rig,count):
